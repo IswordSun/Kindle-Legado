@@ -1,12 +1,14 @@
 # Kindle-Legado · 开源阅读
 
-通过 USB 或 Wi-Fi 把 TXT、EPUB、MOBI、AZW3、PDF、CBZ 等文件传到 Kindle，也可以导入 Legado 3.0 书源，在线搜书、追更，提前下载章节和插图。
+通过 USB 或 Wi-Fi 把 TXT、EPUB、MOBI、AZW3、PDF、CBZ 等文件传到 Kindle，即可离线阅读。
+
+Kindle-Legado 不内置或提供书源。自行导入 Legado 3.0 书源后，可以在线搜书、追更，提前下载章节和插图。
 
 长按正文选中文字，即可划线、写笔记、查词或搜索全书。多台 Kindle 可通过 WebDAV 同步书架、进度、书签和笔记。
 
 **安装前**请确认 Kindle 已越狱，并已安装 KUAL 或 SH_Integration / Scriptlets 文档启动器。
 
-[安装与更新](release/INSTALL.md) · [在线升级](release/ONLINE-UPDATE.md) · [支持的格式](release/INSTALL.md#本地书格式与大小) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [源码构建](release/SOURCE.md)
+[安装与更新](release/INSTALL.md) · [在线升级](release/ONLINE-UPDATE.md) · [支持的格式](release/INSTALL.md#本地书格式与大小) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [评论解析规则](docs/评论解析规则.md) · [源码构建](release/SOURCE.md)
 
 ## 界面预览
 

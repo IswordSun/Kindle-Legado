@@ -234,6 +234,14 @@ def check_launch_assets(read):
 
 
 def write_archive(path, files, metadata):
+    # The source archive includes test fixtures. Ship no importable book sources.
+    for name, (data, _) in files.items():
+        if not name.lower().endswith(".json"):
+            continue
+        value = json.loads(data)
+        entries = value if isinstance(value, list) else [value]
+        if any(isinstance(item, dict) and "bookSourceUrl" in item for item in entries):
+            raise ValueError(f"refusing to package book sources: {name}")
     records = {name: {"bytes": len(data), "mode": f"{mode:04o}", "sha256": digest(data)}
                for name, (data, mode) in files.items()}
     content = {**files, MANIFEST: (json_bytes({**metadata, "files": records}), 0o644)}

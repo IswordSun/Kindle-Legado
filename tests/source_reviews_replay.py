@@ -4,7 +4,6 @@
 import copy
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -168,6 +167,7 @@ def verify(command, base, pages):
         assert reply["ok"], reply
         return reply["result"]
 
+    assert call("sources") == []
     imported = call("import", sources=fixtures(base))
     assert not imported["errors"], imported
 
@@ -231,20 +231,16 @@ def verify(command, base, pages):
     fields["url"] = base + "/html/thread"
     first = call("reviews", **fields, paragraph=0, page=1)["items"][0]
     assert first["body"] == "海风" and first["replies"] == 0
-    root = Path(__file__).resolve().parents[1]
-    sample = json.loads(
-        (root / "samples/评论书源/sources.json").read_text(encoding="utf-8")
-    )
-    jj = json.loads(
-        (root / "tests/fixtures/jjwxc-mobile.json").read_text(encoding="utf-8")
-    )
-    result = call("import", sources=[*sample, jj])
-    assert not result["errors"] and len(result["files"]) == len(sample) + 1
-    assert set(view("段评")) - set(names) == {"第十三区", jj["bookSourceName"]}
-    assert set(view("章评")) - set(names) == {
-        jj["bookSourceName"],
-        *(s["bookSourceName"] for s in sample if "reviewUrl" in s["ruleReview"]),
-    }
+    # Disabling a source stops searches but preserves its review capabilities.
+    disabled = fixtures(base)[:3]
+    for source in disabled:
+        source["enabled"] = False
+        source["bookSourceName"] += "（停用）"
+        source["bookSourceUrl"] += "/disabled"
+    result = call("import", sources=disabled)
+    assert not result["errors"] and len(result["files"]) == len(disabled)
+    assert set(view("段评")) - set(names) == {"灯塔故事（停用）", "阅海（停用）"}
+    assert set(view("章评")) - set(names) == {"灯塔故事（停用）", "海岸连载（停用）"}
     verify_remote(command, call, base, pages)
     print(
         "review rules: capabilities, marks, alignment, JSON, CSS, inline and remote replies, pages and long comments passed"
