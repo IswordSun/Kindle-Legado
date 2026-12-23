@@ -1,5 +1,20 @@
 # 构建输入与复现
 
+## 从 Git 仓库构建
+
+本地预览需要 Rust、Cargo、libclang、C 编译器、patch、pkg-config 和 FreeType。在仓库根目录执行 `bash scripts/build-worker.sh host` 和 `bash scripts/build-native.sh host`。
+
+构建 Kindle 测试包还需要 Python 3、CMake、Zig 和 Rust 的两个 ARM 目标。项目已用 Rust 1.94.1 和 Zig 0.16.0 验证。以下命令从当前提交导出源码，首次构建需要联网获取依赖。
+
+```sh
+rustup target add armv7-unknown-linux-musleabi armv7-unknown-linux-musleabihf
+build=$(bash scripts/build-test-artifacts.sh HEAD | tail -n 1)
+python3 scripts/package-test.py --build "$build" --version 0.7.1-test.1
+python3 scripts/package-test.py --verify dist/0.7.1-test.1/kindle-legado-0.7.1-test.1-install.zip
+```
+
+## 源码包目录
+
 项目源码全部位于 `project/`。原生排版、屏幕驱动、输入和设备识别在 `project/native/core/`，启动和恢复脚本在 `project/device/session/`。两套 Kindle ARM ABI 都从这些路径构建。组件的原始许可证和来源见 `rebuild/COMPONENTS.md`。若单独指定启动器版本，`launcherRevision` 记录实际采用的提交。
 
 `dependencies/legado-*.tar.gz` 是工作进程的固定 Rust 上游快照，`project/engine/` 存放工作进程和应用的补丁。`rebuild/Cargo.lock` 保存应用补丁后的构建锁文件。`dependencies/crates/` 的原始 crate 归档和索引均以这份锁文件为准。`rebuild/Rust-components.json` 列出参与构建的依赖、目标和许可证，`rebuild/Rust-resolution-crates.json` 列出 Cargo 解析工作区时额外读取的归档。两份清单都记录由锁文件校验过的 SHA-256。[Cargo 本地注册表](https://doc.rust-lang.org/cargo/reference/source-replacement.html#local-registry-sources)

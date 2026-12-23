@@ -89,4 +89,4 @@ Wi-Fi 上传 EPUB、PDF、CBZ 时，剩余空间须达到文件大小的 2 倍�
 
 如需同时清除原厂界面恢复日志和书源脚本缓存，确认应用已退出并且原厂界面已恢复后，可通过 SSH 删除 `/var/local/kindle-legado/`。从旧版本迁移前，先确认其中的阅读数据已备份。
 
-`MANIFEST.json` 记录每个安装文件的大小、权限、SHA-256 和构建提交。组件的来源、版本和许可见 `kindle-legado/licenses/`。本地测试记录随项目 README 提供。
+`MANIFEST.json` 记录每个安装文件的大小、权限、SHA-256 和构建提交。组件的来源、版本和许可见 `kindle-legado/licenses/`。
