@@ -8,11 +8,9 @@ echo "$@" >> reads
 if test "$2" = BTstate && test -e unreadable; then exit 1; fi
 if test -e stall; then touch blocked; exec sleep 10; fi
 case "$1:$2" in
-  com.lab126.cmd:wirelessEnable|com.lab126.wifid:enable|com.lab126.btfd:BTstate|com.lab126.powerd:flIntensity) test -f "$2" && read -r n < "$2" && echo "$n";;
+  com.lab126.cmd:wirelessEnable|com.lab126.wifid:enable|com.lab126.btfd:BTstate|com.lab126.powerd:flIntensity|com.lab126.powerd:battLevel|com.lab126.powerd:isCharging) test -f "$2" && read -r n < "$2" && echo "$n";;
   com.lab126.btfd:isAudibleAvailable) echo 1;;
   com.lab126.powerd:flMaxIntensity) echo 24;;
-  com.lab126.powerd:battLevel) echo 86;;
-  com.lab126.powerd:isCharging) echo 0;;
   com.lab126.wifid:scanState) echo idle;;
   com.lab126.wifid:cmState) echo CONNECTED;;
   *) exit 1;;
@@ -23,7 +21,7 @@ cat > "$work/set" <<'SET'
 echo "$@" >> writes
 test ! -f ignore || exit 0
 case "$1:$2:$3" in
-  -s:com.lab126.wifid:scan) test -z "$4";;
+  -s:com.lab126.wifid:scan) test -z "$4" && echo scan >> scans;;
   -s:com.lab126.cmd:ensureConnection) echo "${4#wifi:}" > current;;
   -i:com.lab126.wifid:enable)
     echo "$4" > enable
@@ -34,7 +32,12 @@ case "$1:$2:$3" in
     else
         rm -f address
     fi;;
-  -i:com.lab126.cmd:wirelessEnable|-i:com.lab126.powerd:flIntensity) echo "$4" > "$3";;
+  -i:com.lab126.cmd:wirelessEnable|-i:com.lab126.powerd:flIntensity)
+    echo "$4" > "$3"
+    if test "$3:$4" = wirelessEnable:1 && test -e hold_enable; then
+        touch enabling
+        while test -e hold_enable; do sleep 0.01; done
+    fi;;
   -s:com.lab126.btfd:BTenable)
     if test -e late; then
         (sleep 1 && echo 1 > BTstate) </dev/null >/dev/null 2>&1 &
@@ -56,7 +59,11 @@ case "$3" in
   status) test -e switched && printf 'ssid=Test AP\n';;
   scan_results)
     printf '00:11:22:33:44:55\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tTest\\x20AP\n'
-    printf '00:11:22:33:44:56\t2412\t-51\t[ESS]\tGuest\n';;
+    printf '00:11:22:33:44:56\t2412\t-51\t[ESS]\tGuest\n'
+    printf '00:11:22:33:44:57\t2412\t-50\t[ESS][UTF-8]\tCafe\n'
+    printf '00:11:22:33:44:58\t2412\t-56\t[WPS][ESS][UTF-8]\tLobby\n'
+    printf '00:11:22:33:44:59\t2412\t-59\t[WPA2-EAP-CCMP][ESS][UTF-8]\tOffice\n'
+    printf '00:11:22:33:44:60\t2412\t-60\t[UNKNOWN][ESS]\tOther\n';;
   list_networks)
     printf 'network id / ssid / bssid / flags\n0\tTest AP\tany\t\n1\tGuest\tany\t[CURRENT]\n2\tDistant\tany\t\n';;
   *) exit 1;;
@@ -113,7 +120,7 @@ font=${1:-"$PWD/.build/native-deps/LXGWWenKai-Regular.ttf"}
  TZ=UTC ./check "$font"
  test "$(grep -c 'btfd BTenable' writes)" = 3
  test "$(grep -c 'cmd wirelessEnable 0' writes)" -ge 2
- test "$(grep -c 'wifid enable 1' writes)" = 2
+ test "$(grep -c 'wifid enable 1' writes)" = 4
  test "$(grep -c 'wifid enable 0' writes)" -ge 2
  test -e secured && test -e guest
  ! grep -q qqqqqqqq writes

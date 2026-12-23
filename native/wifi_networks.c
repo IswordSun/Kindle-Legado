@@ -145,9 +145,26 @@ static enum kl_wifi_security security(const char *flags) {
     if (strcasestr(flags,"PSK")) return KL_SECURITY_PSK;
     if (strcasestr(flags,"EAP") || strcasestr(flags,"WEP") || strcasestr(flags,"SAE") ||
         strcasestr(flags,"OWE") || strcasestr(flags,"WPA")) return KL_SECURITY_OTHER;
-    if (!strcasecmp(flags,"NONE") || !strcasecmp(flags,"OPEN") || !strcmp(flags,"[ESS]"))
-        return KL_SECURITY_OPEN;
-    return KL_SECURITY_UNKNOWN;
+    if (!strcasecmp(flags,"NONE") || !strcasecmp(flags,"OPEN")) return KL_SECURITY_OPEN;
+    /* wpa_cli may add capabilities before or after [ESS]. Only ignore
+       known metadata: protected networks also advertise [ESS]. */
+    static const char *const metadata[]={
+        "[UTF-8]", "[WPS]", "[WPS-PBC]", "[WPS-PIN]", "[WPS-AUTH]"
+    };
+    int ess=0;
+    while (*flags) {
+        if (!strncmp(flags,"[ESS]",5)) {
+            ess=1;
+            flags+=5;
+            continue;
+        }
+        size_t i=0;
+        while (i<sizeof(metadata)/sizeof(metadata[0]) &&
+               strncmp(flags,metadata[i],strlen(metadata[i]))) ++i;
+        if (i==sizeof(metadata)/sizeof(metadata[0])) return KL_SECURITY_UNKNOWN;
+        flags+=strlen(metadata[i]);
+    }
+    return ess ? KL_SECURITY_OPEN : KL_SECURITY_UNKNOWN;
 }
 
 /* Saved profiles only annotate live results. Never insert a network from

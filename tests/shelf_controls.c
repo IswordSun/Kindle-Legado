@@ -84,6 +84,78 @@ static void bluetooth_bar(kl_shelf_controls c, kl_core_font *font) {
     free(p.c);
 }
 
+static void check_status_refresh(kl_shelf_controls *c, kl_core_font *font) {
+    time_t next=(c->sample_minute+1)*60;
+    off_t reads=size("reads");
+    kl_shelf_controls_tick(c,next-1);
+    assert(!c->job && reads==size("reads"));
+    write_value("battLevel",90);
+    write_value("isCharging",1);
+    write_value("BTstate",0);
+    write_value("wirelessEnable",0);
+    /* A full redraw may already have advanced the clock. */
+    c->minute=next/60;
+    kl_shelf_controls_tick(c,next);
+    wait_for_result(c);
+    assert(c->dirty && c->current.status.battery==90 && c->current.status.charging==1);
+    assert(c->current.status.bluetooth==0 && c->current.status.wifi==KL_CORE_WIFI_OFF && c->current.flight==1);
+    render(c,font,600,800);
+    reads=size("reads");
+    kl_shelf_controls_tick(c,next+59);
+    assert(!c->job && reads==size("reads"));
+    kl_shelf_controls_tick(c,next+60);
+    wait_for_result(c);
+    assert(!c->dirty && size("reads")>reads);
+    write_value("battLevel",86);
+    write_value("isCharging",0);
+    write_value("BTstate",1);
+    write_value("wirelessEnable",1);
+    kl_shelf_controls_tick(c,next+600);
+    wait_for_result(c);
+    assert(c->dirty && c->current.status.wifi==KL_CORE_WIFI_CONNECTED && c->current.status.battery==86);
+    assert(access("writes",F_OK)!=0);
+}
+
+static void begin_slow_enable(kl_shelf_controls *c, kl_core_font *font) {
+    assert(c->open && !c->picker && c->current.status.wifi==KL_CORE_WIFI_OFF);
+    touch(c,292,268,292,268);
+    render(c,font,1072,1448);
+    write_value("hold_enable",1);
+    assert(kl_shelf_controls_touch(c,1072,910,240,910,240));
+    for (int i=0;i<400 && access("enabling",F_OK);++i)
+        nanosleep(&(struct timespec){.tv_nsec=5000000},NULL);
+    assert(!unlink("enabling"));
+}
+
+static void check_enable_interruption(kl_shelf_controls *c, kl_core_font *font) {
+    off_t scans=size("scans");
+    begin_slow_enable(c,font);
+    /* Back between the two system writes must only drop the pending scan. */
+    assert(kl_shelf_controls_touch(c,1072,100,112,100,112));
+    assert(!c->picker && c->open && c->job);
+    assert(!unlink("hold_enable"));
+    wait_for_result(c);
+    assert(!c->notice && c->current.status.wifi==KL_CORE_WIFI_CONNECTED);
+    assert(size("scans")==scans);
+    touch(c,292,160,292,160);
+    assert(!c->notice && c->current.flight==1);
+
+    /* Sleep must stop the worker. A partial request cannot block the retry. */
+    begin_slow_enable(c,font);
+    kl_shelf_controls_suspend(c);
+    assert(!c->job && !c->picker && !c->visible);
+    assert(!unlink("hold_enable"));
+    kl_shelf_controls_visible(c,1);
+    wait_for_result(c);
+    touch(c,500,4,501,202);
+    assert(c->current.status.wifi==KL_CORE_WIFI_OFF);
+    touch(c,292,160,292,160);
+    assert(!c->notice && c->current.status.wifi==KL_CORE_WIFI_CONNECTED);
+    assert(size("scans")==scans);
+    touch(c,292,160,292,160);
+    assert(!c->notice && c->current.flight==1);
+}
+
 int main(int argc, char **argv) {
     assert(argc==2);
     kl_core_font *font=kl_core_font_open(argv[1],38);
@@ -95,6 +167,8 @@ int main(int argc, char **argv) {
     write_value("enable",1);
     write_value("BTstate",1);
     write_value("flIntensity",12);
+    write_value("battLevel",86);
+    write_value("isCharging",0);
     kl_shelf_controls_visible(&c,1);
     wait_for_result(&c);
     assert(c.current.status.battery==86 && c.current.status.charging==0 && c.current.status.bluetooth==1);
@@ -108,6 +182,7 @@ int main(int argc, char **argv) {
     off_t reads=size("reads");
     for(int i=0;i<10000;i++) {kl_shelf_controls_visible(&c,1); kl_shelf_controls_poll(&c);}
     assert(!c.job && reads==size("reads"));
+    check_status_refresh(&c,font);
     touch(&c,500,4,501,202);
     assert(c.open && c.current.light.level==12 && c.current.light.max==24);
     render(&c,font,1072,1448);
@@ -146,6 +221,13 @@ int main(int argc, char **argv) {
     assert(c.picker->editing && !c.picker->show_password);
     render(&c,font,1072,1448);
     strcpy(c.picker->password,"Book@2026");
+    quiet=size("writes");
+    c.picker->notice="输入提示";
+    kl_shelf_controls_tick(&c,(c.sample_minute+1)*60);
+    wait_for_result(&c);
+    assert(c.picker->notice && !strcmp(c.picker->notice,"输入提示") && size("writes")==quiet);
+    kl_shelf_controls_tick(&c,(c.sample_minute+1)*60);
+    assert(c.job);
     touch(&c,84,466,84,466);
     assert(c.picker->show_password && !strcmp(c.picker->password,"Book@2026"));
     touch(&c,900,466,900,466);
@@ -201,14 +283,20 @@ int main(int argc, char **argv) {
     assert(!strcmp(c.current.ssid,"Guest"));
     write_value("use_wpa",1);
     touch(&c,920,110,920,110);
-    assert(c.picker->list.count==2 && c.picker->list.items[0].saved &&
+    assert(c.picker->list.count==6 && c.picker->list.items[0].saved &&
            !strcmp(c.picker->list.items[0].ssid,"Test AP") && c.picker->list.items[1].security==KL_SECURITY_OPEN);
+    assert(c.picker->list.items[2].security==KL_SECURITY_OPEN);
+    assert(c.picker->list.items[3].security==KL_SECURITY_OPEN);
+    assert(c.picker->list.items[4].security==KL_SECURITY_OTHER);
+    assert(c.picker->list.items[5].security!=KL_SECURITY_OPEN);
     assert(c.picker->list.current_row==2 && !kl_wifi_other(&c.picker->list,1,c.current.ssid));
     assert(!strcmp(c.current.ssid,"Guest"));
     write_value("switched",1);
     touch(&c,920,110,920,110);
     assert(!strcmp(c.current.ssid,"Test AP") && c.picker->list.current_row==1);
     assert(kl_wifi_other(&c.picker->list,1,c.current.ssid));
+    assert(kl_picker_tap(c.picker,1072,64,350,550,c.current.ssid,1,0)==PICK_CREATE);
+    assert(!c.picker->editing && !strcmp(c.picker->list.items[c.picker->selected].ssid,"Cafe"));
     unlink("switched");
     unlink("use_wpa");
     write_value("empty_scan",1);
@@ -224,6 +312,7 @@ int main(int argc, char **argv) {
     unlink("stuck");
     touch(&c,292,160,292,160);
     assert(c.current.flight==1 && c.current.status.wifi==KL_CORE_WIFI_OFF && c.current.status.bluetooth==1);
+    check_enable_interruption(&c,font);
     bluetooth_bar(c, font);
     render(&c,font,1072,1448);
     off_t writes=size("writes");
@@ -287,6 +376,7 @@ int main(int argc, char **argv) {
     kl_shelf_controls_suspend(&c);
     assert(!c.visible && !c.open && !c.job && !c.refresh);
     reads=size("reads"); writes=size("writes");
+    kl_shelf_controls_tick(&c,34920);
     for(int i=0;i<10000;i++) kl_shelf_controls_poll(&c);
     nanosleep(&(struct timespec){.tv_nsec=220000000},NULL);
     assert(!c.job && size("reads")==reads && size("writes")==writes);
@@ -314,5 +404,5 @@ int main(int argc, char **argv) {
     kl_shelf_controls_visible(&c,0);
     assert(!c.job && !c.visible && !c.open);
     kl_core_font_close(font);
-    puts("Shelf controls: gestures, glyph bounds, linked Wi-Fi, scan, select, password, cancellation, Bluetooth readback, brightness, failure, cancel and sleep passed");
+    puts("Shelf controls: gestures, glyph bounds, minute refresh, interrupted Wi-Fi, scan, open networks, password, Bluetooth readback, brightness, cancellation and sleep passed");
 }

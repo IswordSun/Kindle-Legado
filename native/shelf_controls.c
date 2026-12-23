@@ -9,12 +9,12 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
-enum control { WIFI, BLUETOOTH, LIGHT, SAMPLE, SCAN, JOIN, FLIGHT };
+enum control { WIFI, BLUETOOTH, LIGHT, SAMPLE, SCAN, JOIN, FLIGHT, PERIODIC };
 typedef struct kl_shelf_job {
     pthread_t thread;
     atomic_int cancel, done;
     enum control action;
-    int target, panel, scan;
+    int target, panel;
     kl_wifi_list *networks;
     kl_wifi_entry entry;
     char password[65];
@@ -92,7 +92,7 @@ static void *perform(void *context) {
             j->notice = kl_wifi_join(&j->entry, j->password, j->target, canceled, j);
             kl_wifi_clear(j->password, sizeof(j->password));
         }
-        if (j->scan && !j->notice && !canceled(j)) {
+        if (j->action == SCAN && !canceled(j)) {
             kl_core_wifi wifi;
             if (kl_core_wifi_read(&wifi) || !wifi.enabled) j->notice = "请先开启 Wi-Fi";
             else j->notice = kl_wifi_scan(j->networks, canceled, j);
@@ -131,8 +131,10 @@ static void *perform(void *context) {
 
 static void start(kl_shelf_controls *c, enum control action, int target) {
     if (c->job || !c->visible) return;
-    if (action != SAMPLE) c->dirty = 1;
-    c->notice = NULL;
+    if (action != PERIODIC) {
+        if (action != SAMPLE) c->dirty = 1;
+        c->notice = NULL;
+    }
     job *j = calloc(1, sizeof(*j));
     if (j) {
         atomic_init(&j->done, 0);
@@ -141,14 +143,13 @@ static void start(kl_shelf_controls *c, enum control action, int target) {
         j->target = target;
         j->result = c->current;
         j->panel = c->open;
-        j->scan = action == SCAN || (action == WIFI && target && c->picker);
-        if (j->scan) j->networks = calloc(1, sizeof(*j->networks));
+        if (action == SCAN) j->networks = calloc(1, sizeof(*j->networks));
         if (action == JOIN) {
             j->entry = c->picker->list.items[c->picker->selected];
             strcpy(j->password, c->picker->password);
             kl_picker_reset(c->picker);
         }
-        if ((!j->scan || j->networks) && !pthread_create(&j->thread, NULL, perform, j)) {
+        if ((action != SCAN || j->networks) && !pthread_create(&j->thread, NULL, perform, j)) {
             c->job = j;
             return;
         }
@@ -156,6 +157,7 @@ static void start(kl_shelf_controls *c, enum control action, int target) {
         kl_wifi_clear(j->password, sizeof(j->password));
         free(j);
     }
+    if (action == PERIODIC) return;
     if (c->picker) c->picker->notice = "请重试";
     c->notice = "请重试";
     c->dirty = 1;
@@ -167,11 +169,17 @@ static void finish(kl_shelf_controls *c, int cancel) {
     if (cancel) atomic_store(&j->cancel, 1);
     pthread_join(j->thread, NULL);
     if (!cancel) {
+        int periodic = j->action == PERIODIC;
+        int network_changed = strcmp(c->current.ssid, j->result.ssid) != 0;
+        if (!periodic || network_changed || c->current.flight != j->result.flight ||
+            c->current.light.level != j->result.light.level || c->current.light.max != j->result.light.max ||
+            !kl_core_device_status_equal(&c->current.status, &j->result.status)) c->dirty = 1;
         c->current = j->result;
         if (c->current.status.bluetooth >= 0) c->has_bluetooth = 1;
-        c->notice = j->notice;
+        if (!periodic) c->notice = j->notice;
         kl_wifi_picker *p = c->picker;
-        if (p) {
+        if (p && periodic && network_changed) p->list.current_row = 0;
+        if (p && !periodic) {
             if (j->networks || j->action == WIFI) {
                 p->list = j->networks ? *j->networks : (kl_wifi_list){0};
                 p->page = p->retry = 0;
@@ -190,7 +198,6 @@ static void finish(kl_shelf_controls *c, int cancel) {
             }
             p->notice = c->notice;
         }
-        c->dirty = 1;
     }
     free(j->networks);
     kl_wifi_clear(j->password, sizeof(j->password));
@@ -200,7 +207,7 @@ static void finish(kl_shelf_controls *c, int cancel) {
 
 static void close_picker(kl_shelf_controls *c) {
     if (!c->picker) return;
-    if (c->job && (c->job->action == SCAN || c->job->action == JOIN || c->job->scan)) {
+    if (c->job && (c->job->action == SCAN || c->job->action == JOIN)) {
         finish(c, 1);
         start(c, SAMPLE, 0);
     }
@@ -228,13 +235,28 @@ void kl_shelf_controls_visible(kl_shelf_controls *c, int visible) {
         if (c->visible) kl_shelf_controls_suspend(c);
     } else if (!c->visible) {
         c->visible = 1;
+        c->sample_minute = time(NULL)/60;
         start(c, SAMPLE, 0);
     }
 }
 
+/* Called only by the awake loop. Drawing a page can update the clock before
+   this tick, so keep the last sample independent of the displayed minute. */
+void kl_shelf_controls_tick(kl_shelf_controls *c, time_t now) {
+    if (!c->visible || c->job || now < 0 || c->sample_minute == now/60) return;
+    c->sample_minute = now/60;
+    start(c, PERIODIC, 0);
+}
+
 void kl_shelf_controls_poll(kl_shelf_controls *c) {
     if (!c->visible) return;
-    if (c->job && atomic_load(&c->job->done)) finish(c, 0);
+    if (c->job && atomic_load(&c->job->done)) {
+        /* Back can dismiss the picker between the two radio writes. Only
+           the follow-up scan belongs to the picker, not the switch. */
+        int enabled = c->job->action == WIFI && c->job->target;
+        finish(c, 0);
+        if (enabled && c->picker && !c->notice) start(c, SCAN, 0);
+    }
     if (!c->job && c->refresh) {
         c->refresh = 0;
         if (c->open) start(c, SAMPLE, 0);
@@ -258,6 +280,8 @@ static int switch_center(int w, panel a, int count, int index) {
 
 int kl_shelf_controls_touch(kl_shelf_controls *c, int w, int x, int y, int ex, int ey) {
     if (!c->visible) return 0;
+    /* A background read must never consume a key press or switch tap. */
+    if (c->open && c->job && c->job->action == PERIODIC) finish(c, 1);
     int bar = kl_shelf_bar_height(w), dx = abs(ex-x), dy = ey-y;
     int tap = dx < 30 && abs(dy) < 30;
     if (!c->open) {
@@ -443,7 +467,7 @@ static int draw_panel(kl_shelf_controls *c, painter *p) {
         snprintf(value, sizeof(value), "%d", f.level);
         if (label(p, (kl_core_ui_box){a.plus+3*r,y-bar/2,w-a.inset-a.plus-3*r,bar}, value, 1, 0)) return -1;
     } else if (label(p, (kl_core_ui_box){a.left,y-bar/2,a.right-a.left,bar},
-                     c->job ? "读取中…" : "不可用", 1, 0)) return -1;
+                     c->job && c->job->action != PERIODIC ? "读取中…" : "不可用", 1, 0)) return -1;
     if (kl_core_font_size(p->font, kl_core_ui_text_size(w, 28)) ||
         label(p, (kl_core_ui_box){a.inset,a.bottom-bar,w/2-a.inset*2,bar}, c->notice, 0, 0)) return -1;
     chevron(p, a.bottom-bar/2, -1);
@@ -469,7 +493,7 @@ int kl_shelf_controls_draw(kl_shelf_controls *c, painter *p, time_t now) {
         icon(p, FLIGHT, w-inset-used+kl_core_ui_unit(w,27), bar/2, kl_core_ui_unit(w,34), 0);
     if (!c->open) chevron(p, bar/2, 1);
     else if (c->picker) {
-        const char *busy = !c->job ? NULL : c->job->action == JOIN ? "正在连接…" :
+        const char *busy = !c->job || c->job->action == PERIODIC ? NULL : c->job->action == JOIN ? "正在连接…" :
             c->job->action == SCAN ? "正在扫描…" : "正在切换…";
         if (kl_picker_draw(c->picker,p,bar,c->current.ssid,state(&c->current,WIFI)==1,busy)) return -1;
     } else if (draw_panel(c,p)) return -1;

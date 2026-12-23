@@ -17,7 +17,7 @@ typedef struct {
     kl_shelf_snapshot current;
     struct kl_shelf_job *job;
     struct kl_wifi_picker *picker;
-    time_t minute;
+    time_t minute, sample_minute;
     const char *notice;
     int open, visible, dirty, refresh, has_bluetooth;
 } kl_shelf_controls;
@@ -27,6 +27,7 @@ void kl_shelf_controls_back(kl_shelf_controls *c);
 void kl_shelf_controls_suspend(kl_shelf_controls *c);
 void kl_shelf_controls_visible(kl_shelf_controls *c, int visible);
 void kl_shelf_controls_poll(kl_shelf_controls *c);
+void kl_shelf_controls_tick(kl_shelf_controls *c, time_t now);
 int kl_shelf_controls_touch(kl_shelf_controls *c, int w, int x, int y, int end_x, int end_y);
 int kl_shelf_controls_draw(kl_shelf_controls *c, painter *p, time_t now);
 static inline int kl_shelf_bar_height(int w) { return kl_core_ui_unit(w, 64); }

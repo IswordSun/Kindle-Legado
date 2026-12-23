@@ -7708,6 +7708,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
                page, avoid decoding covers and send just changed pixels. */
             if (!touched && ui.controls.visible) {
                 time_t now = time(NULL);
+                kl_shelf_controls_tick(&ui.controls, now);
                 if (ui.controls.dirty || now/60 != ui.controls.minute) {
                     painter bar = {kl_core_eink_draw_page(display), g.width, (int)display->yres, (int)display->line_length, font};
                     uint8_t *shown = kl_core_eink_show_page(display);
