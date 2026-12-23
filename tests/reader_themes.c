@@ -30,10 +30,48 @@ static void test_font_picker(kl_core_reader *reader, kl_core_eink *screen, const
     }
 }
 
+static void test_left_tap(kl_core_reader *reader, kl_core_eink *screen, const char *path) {
+    kl_settings_menu m = {.page = KL_SETTINGS_DEVICE, .style_path = path};
+    unsigned w = reader->width, left = w / 3, right = 2 * w / 3;
+    kl_settings_load_taps(&m);
+    assert(!m.left_tap_next && kl_reader_tap_direction(w, 0, left-1, m.left_tap_next, 0) == -1);
+    for (int i = 0; i < 4; ++i) {
+        m.warmth.max = i & 1;
+        m.bluetooth_known = i >> 1;
+        settings_layout g = arrange(&m, reader);
+        assert(g.height > 0 && g.panel.y >= 0 && !kl_settings_draw(&m, reader, screen));
+        assert(menu_setting(&m, reader, screen, 2).key == PAGE_ANIMATION);
+        assert(menu_setting(&m, reader, screen, 4).key == LIGHT);
+        assert(menu_setting(&m, reader, screen, 5 + m.warmth.max).key == WIFI);
+        assert(menu_setting(&m, reader, screen, (int)row_count(&m)-1).key == (m.bluetooth_known ? BLUETOOTH : WIFI));
+        int y = g.rows.y + 3*g.height + g.height/2;
+        assert(hit(&m, reader, screen, g.rows.x+1, y, 0).key == LEFT_TAP_NEXT);
+        assert(hit(&m, reader, screen, g.rows.x+g.rows.w-1, y, 0).key == LEFT_TAP_NEXT);
+    }
+    assert(!toggle_left_tap(&m) && m.left_tap_next);
+    m = (kl_settings_menu){.page = KL_SETTINGS_DEVICE, .style_path = path};
+    kl_settings_load_taps(&m);
+    assert(m.left_tap_next && menu_setting(&m, reader, screen, 3).value == 1);
+    assert(kl_reader_tap_direction(w, left-1, left-1, m.left_tap_next, 0) == 1);
+    for (int enabled = 0; enabled < 2; ++enabled) {
+        assert(kl_reader_tap_direction(w, left-1, left, enabled, 0) == 0);
+        assert(kl_reader_tap_direction(w, left, right-1, enabled, 0) == 0);
+        assert(kl_reader_tap_direction(w, right, right-1, enabled, 0) == 0);
+        assert(kl_reader_tap_direction(w, right, w-1, enabled, 0) == 1);
+        assert(kl_reader_tap_direction(w, 1, 1, enabled, 1) == -1);
+        assert(kl_reader_tap_direction(w, right, right, enabled, 1) == 1);
+    }
+    assert(!toggle_left_tap(&m) && !m.left_tap_next);
+    kl_settings_load_taps(&m);
+    assert(!m.left_tap_next);
+    m.style_path = NULL;
+    assert(toggle_left_tap(&m) && !m.left_tap_next);
+}
+
 static void test_wifi_resume(kl_core_reader *reader, kl_core_eink *screen) {
     kl_settings_menu m = {.page = KL_SETTINGS_DEVICE};
     const unsigned delays[] = {1000, 2000, 4000, 8000};
-    const int row = 4;  // No warmth control on this device.
+    const int row = 5;  // No warmth control on this device.
     assert(kl_settings_wifi_sample(&m, KL_CORE_WIFI_OFF));
     for (unsigned i = 0; i < sizeof(delays)/sizeof(delays[0]); ++i) {
         assert(kl_settings_wifi_sample(&m, -1) == (i == 0));
@@ -87,6 +125,7 @@ void test_themes(const char *font, const char *path, int w, int h, unsigned ppi)
     kl_settings_menu m = {.style_path = path};
     kl_core_eink screen = {.line_length = w, .page_count = 1, .render_buffer = calloc(w, h)};
     assert(screen.render_buffer);
+    test_left_tap(&r, &screen, path);
     test_wifi_resume(&r, &screen);
     test_font_picker(&r, &screen, font);
     settings_layout g = arrange(&m, &r);

@@ -26,6 +26,7 @@ typedef struct {
     kl_settings_page page;
     const char *notice, *style_path;
     kl_core_reader_style themes[KL_THEME_SLOTS];
+    int left_tap_next;
     int saved[KL_THEME_SLOTS], slot, confirm, preferred_theme;
     kl_core_font_catalog fonts;
     size_t font_page;
@@ -38,6 +39,7 @@ typedef struct {
     kl_bluetooth_task *bluetooth_task;
 } kl_settings_menu;
 
+void kl_settings_load_taps(kl_settings_menu *menu);
 void kl_settings_open(kl_settings_menu *menu, kl_settings_page page, const char *font);
 void kl_settings_close(kl_settings_menu *menu);
 int kl_settings_poll(kl_settings_menu *menu);

@@ -3,6 +3,9 @@
 #include "reader_controls.h"
 #include "runtime.h"
 #include "display.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <pthread.h>
@@ -19,7 +22,7 @@ struct kl_bluetooth_task {
 enum {
     FONT, SIZE, WEIGHT, LINE_SPACE, PARAGRAPH_SPACE, TEXT_FLOW, INDENT, SKIP_BLANK_LINES,
     HORIZONTAL_MARGIN, TOP_MARGIN, BOTTOM_MARGIN,
-    ROTATION, REFRESH_PAGES, PAGE_ANIMATION, LIGHT, WARMTH, WIFI, BLUETOOTH,
+    ROTATION, REFRESH_PAGES, PAGE_ANIMATION, LEFT_TAP_NEXT, LIGHT, WARMTH, WIFI, BLUETOOTH,
     THEMES, THEME_APPLY, THEME_SAVE, THEME_REPLACE, THEME_DELETE, THEME_CONFIRM, THEME_CANCEL,
     CLOSE, FONT_PREV, FONT_NEXT, FIRST_FONT
 };
@@ -57,7 +60,7 @@ static int text_width(kl_core_font *font, const char *text) {
 static size_t row_count(const kl_settings_menu *menu) {
     if (menu->page == KL_SETTINGS_TYPE) return 9;
     if (menu->page == KL_SETTINGS_THEMES) return BUILTINS + KL_THEME_SLOTS;
-    if (menu->page == KL_SETTINGS_DEVICE) return 5 + (menu->warmth.max > 0) + menu->bluetooth_known;
+    if (menu->page == KL_SETTINGS_DEVICE) return 6 + (menu->warmth.max > 0) + menu->bluetooth_known;
     return FONT_ROWS + 1;
 }
 
@@ -142,6 +145,36 @@ void kl_settings_close(kl_settings_menu *menu) {
     kl_core_wifi_task_drain(menu->wifi_task);
     menu->wifi_task = NULL;
     release_bluetooth(menu);
+}
+
+// Keep this device preference independent of WRSTYLE versions and saved themes.
+static int tap_path(const kl_settings_menu *menu, char path[1024]) {
+    if (!menu->style_path || !*menu->style_path) return -1;
+    int n = snprintf(path, 1024, "%s.left-tap-next", menu->style_path);
+    return n > 0 && n < 1024 ? 0 : -1;
+}
+
+void kl_settings_load_taps(kl_settings_menu *menu) {
+    char path[1024];
+    struct stat st;
+    menu->left_tap_next = !tap_path(menu, path) && !lstat(path, &st) && S_ISREG(st.st_mode);
+}
+
+static int toggle_left_tap(kl_settings_menu *menu) {
+    char path[1024];
+    if (tap_path(menu, path)) return -1;
+    if (menu->left_tap_next) {
+        if (unlink(path) && errno != ENOENT) return -1;
+    } else {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) return -1;
+        if (close(fd)) {
+            unlink(path);
+            return -1;
+        }
+    }
+    menu->left_tap_next = !menu->left_tap_next;
+    return 0;
 }
 
 void kl_settings_open(kl_settings_menu *menu, kl_settings_page page, const char *font) {
@@ -244,6 +277,7 @@ static setting menu_setting(const kl_settings_menu *menu,const kl_core_reader *r
         {ROTATION, (int)display->landscape, 0, 3, "屏幕方向", NULL},
         {REFRESH_PAGES, (int)kl_core_reader_refresh_pages(s), 1, KL_CORE_READER_REFRESH_MAX, "全刷频率", NULL},
         {PAGE_ANIMATION, s->page_animation, 0, 1, "翻页动画", s->page_animation ? "开" : "关"},
+        {LEFT_TAP_NEXT, menu->left_tap_next, 0, 1, "左侧点击下一页", menu->left_tap_next ? "开" : "关"},
         {LIGHT, menu->light.level, 0, menu->light.max, "亮度", menu->light.max ? NULL : "不可用"},
         {WARMTH, menu->warmth.level, 0, menu->warmth.max, "色温", NULL},
         {WIFI, menu->wifi_known && !menu->wifi_task ? menu->wifi.enabled : -1, 0, 1, "Wi-Fi", menu->wifi_task ? "切换中…" :
@@ -270,7 +304,7 @@ static void control_boxes(kl_core_ui_box row,int w,kl_core_ui_box *less,kl_core_
 }
 
 static int is_switch(int key) {
-    return key == PAGE_ANIMATION || key == WIFI || key == BLUETOOTH;
+    return key == PAGE_ANIMATION || key == LEFT_TAP_NEXT || key == WIFI || key == BLUETOOTH;
 }
 
 static int has_slider(setting s) {
@@ -340,6 +374,7 @@ static int draw_text_flow(painter *p, kl_core_ui_box row, const kl_core_reader_s
 static int draw_setting(painter *p, kl_core_ui_box row, setting s) {
     int radius = kl_core_ui_unit(p->w, 16);
     kl_core_ui_box name = {row.x, row.y, row.w / 3, row.h};
+    if (s.key == LEFT_TAP_NEXT) name.w = row.w / 2;
     if (label(p, name, s.label, 0, INK)) return -1;
     if (s.key == ROTATION) {
         const char *labels[] = {"竖屏", "左横", "右横"};
@@ -767,6 +802,9 @@ static kl_settings_result device_action(kl_settings_menu *menu,kl_core_reader *r
         reader->style.page_animation = !reader->style.page_animation;
         printf("reader page_animation=%d\n", reader->style.page_animation);
         return KL_SETTINGS_READER_OPTIONS;
+    case LEFT_TAP_NEXT:
+        if (toggle_left_tap(menu)) menu->notice = "设置保存失败，请检查可用空间";
+        return KL_SETTINGS_REDRAW;
     case LIGHT:
         if (!menu->light.max) return KL_SETTINGS_NONE;
         failed = kl_core_frontlight_set(&menu->light,menu->light.level+action.direction);
