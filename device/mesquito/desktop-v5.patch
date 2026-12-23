@@ -1,0 +1,31 @@
+--- desktop.js
++++ desktop.js
+@@ -8,5 +8,6 @@
+   var generation = 0;
+   function nativeReader(app) {
+-    return (app.id === 'tech.isword.weread' || app.id === 'tech.isword.weread.test') &&
++    return (app.id === 'tech.isword.weread' || app.id === 'tech.isword.weread.test' ||
++            app.id === 'tech.isword.legado') &&
+       app.launchUri === 'app://tech.hackerdude.shell_integration.launcher/mnt/us/apps/' + app.id + '/start-store.sh';
+   }
+@@ -36,5 +37,5 @@
+     });
+   }
+-  function rank(app) { return (app.id === 'tech.isword.weread' || app.id === 'tech.isword.weread.test') ? 0 : app.id === 'tech.isword.wrdev' ? 1 : 2; }
++  function rank(app) { return (app.id === 'tech.isword.weread' || app.id === 'tech.isword.weread.test' || app.id === 'tech.isword.legado') ? 0 : app.id === 'tech.isword.wrdev' ? 1 : 2; }
+   function render(apps) {
+     list.innerHTML = '';
+@@ -53,5 +54,6 @@
+           bridge.appmgr.start(this.getAttribute('href'));
+         } catch (error) {
+-          summary.textContent = '无法启动微信读书，请检查书库脚本入口';
++          var isLegado = /\/tech\.isword\.legado\/start-store\.sh$/.test(this.getAttribute('href'));
++          summary.textContent = isLegado ? '无法启动开源阅读，请检查书库脚本入口' : '无法启动微信读书，请检查书库脚本入口';
+         }
+         return false;
+@@ -76,3 +78,5 @@
+       link.appendChild(frame); link.appendChild(label);
++      if (app.id === 'tech.isword.legado' && typeof app.description === 'string')
++        description.textContent = app.description;
+       if (description.textContent) link.appendChild(description);
+       item.appendChild(link); list.appendChild(item);

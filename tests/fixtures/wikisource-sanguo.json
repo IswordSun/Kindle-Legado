@@ -1,0 +1,25 @@
+{
+  "bookSourceName": "维基文库《三国演义》",
+  "bookSourceType": 0,
+  "bookSourceUrl": "https://zh.wikisource.org",
+  "header": "{\"User-Agent\": \"Kindle-Legado/0.1 (local e-reader compatibility test)\"}",
+  "searchUrl": "https://zh.wikisource.org/w/api.php?action=query&prop=info&inprop=url&redirects=1&formatversion=2&format=json&titles={{key}}",
+  "ruleSearch": {
+    "bookList": "$.query.pages[*]",
+    "name": "$.title",
+    "bookUrl": "$.fullurl"
+  },
+  "ruleBookInfo": {
+    "name": "@css:h1@text",
+    "author": "@css:#mw-content-text a[title='Author:羅貫中']@text",
+    "tocUrl": "@css:link[rel=canonical]@href"
+  },
+  "ruleToc": {
+    "chapterList": "@css:#mw-content-text a[title^='三國演義/第']:not([href*='#'])",
+    "chapterName": "@css:@text",
+    "chapterUrl": "@css:@href"
+  },
+  "ruleContent": {
+    "content": "@css:#mw-content-text .mw-parser-output p@text"
+  }
+}

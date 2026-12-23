@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>开源阅读 · Wi-Fi 传书</title>
+<style>
+  :root {
+    color-scheme: light;
+    --paper: #f4f2eb;
+    --surface: #fffefa;
+    --ink: #202820;
+    --muted: #59635a;
+    --line: #dfdfd4;
+    --green: #235943;
+    --green-soft: #edf4ec;
+    --error: #9d342b;
+    font: 16px/1.5 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--paper);
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; }
+  button, input { font: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .48; }
+  button:focus-visible, input:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--green); outline-offset: 4px;
+  }
+  [hidden] { display: none !important; }
+  .shell { max-width: 64rem; margin: auto; padding: 0 clamp(1rem, 4vw, 2.5rem); }
+  .masthead {
+    border-bottom: 1px solid var(--line); background: var(--surface);
+  }
+  .masthead .shell {
+    min-height: 4.5rem; display: flex; gap: 1rem; align-items: center; justify-content: space-between;
+  }
+  .brand { display: flex; gap: .75rem; align-items: center; font-weight: 700; }
+  .brand-mark {
+    position: relative; display: grid; place-items: center;
+    width: 2.125rem; height: 2.125rem; border-radius: .55rem; background: var(--green);
+  }
+  .brand-mark::before {
+    content: ""; width: 1rem; height: 1.125rem; border: 2px solid white; border-radius: .12rem .3rem .3rem .12rem;
+  }
+  .brand-mark::after { content: ""; position: absolute; width: .43rem; height: 2px; background: white; top: .86rem; }
+  .page-intro { margin: clamp(1.6rem, 6vw, 3.7rem) 0 1.7rem; }
+  h1, h2, p { margin: 0; }
+  h1 {
+    font: 700 clamp(2.15rem, 5.5vw, 3.3rem)/1.12 Georgia, "Songti SC", "SimSun", serif;
+    letter-spacing: -.035em;
+  }
+  .page-intro p { color: var(--muted); margin-top: .65rem; }
+  .workspace {
+    display: grid; grid-template-columns: minmax(0, 1.95fr) minmax(15rem, 1fr);
+    gap: 1rem; align-items: start;
+  }
+  .panel {
+    min-width: 0; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 1rem; padding: clamp(1rem, 3vw, 1.55rem);
+    box-shadow: 0 3px 8px #242c2010;
+  }
+  .panel h2 { font-size: 1.05rem; }
+  .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: .6rem; margin-bottom: 1rem; }
+  .count { color: var(--muted); font-size: .82rem; }
+  .drop {
+    min-height: 12.25rem; padding: 1rem; display: grid; place-items: center; align-content: center;
+    gap: .65rem; text-align: center; border: 1px dashed #9bb19d; border-radius: .75rem; background: #f8faf5;
+  }
+  .drop[data-over="true"] { background: var(--green-soft); border-color: var(--green); }
+  .drop p { color: var(--muted); font-size: .86rem; }
+  .drop-icon {
+    position: relative; width: 2.6rem; height: 2.6rem; border-radius: .8rem;
+    background: #e5efe4; color: var(--green);
+  }
+  .drop-icon::before {
+    content: ""; position: absolute; top: .74rem; left: 1.02rem; width: .55rem; height: .55rem;
+    border: solid currentColor; border-width: 2px 0 0 2px; transform: rotate(45deg);
+  }
+  .drop-icon::after {
+    content: ""; position: absolute; left: .77rem; top: .84rem; width: 1.05rem; height: 1rem;
+    border-bottom: 2px solid currentColor;
+    background: linear-gradient(currentColor, currentColor) center top / 2px 80% no-repeat;
+  }
+  .visually-hidden {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+  }
+  .queue { list-style: none; margin: .7rem 0 0; padding: 0; max-height: 17rem; overflow-y: auto; }
+  .queue li {
+    display: grid; grid-template-columns: 2.5rem minmax(0, 1fr); gap: .7rem;
+    padding: .82rem 0; align-items: start; border-bottom: 1px solid var(--line);
+  }
+  .queue li:last-child { border-bottom: 0; padding-bottom: 0; }
+  .file-kind {
+    display: grid; place-items: center; height: 2.4rem; border-radius: .45rem;
+    background: var(--green-soft); color: var(--green); font-size: .68rem; font-weight: 750;
+  }
+  .file-name { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-info {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: .5rem; min-width: 0; color: var(--muted); font-size: .8rem;
+  }
+  .file-info span:first-child { white-space: nowrap; }
+  .file-state { text-align: right; overflow-wrap: anywhere; }
+  .queue [data-state="added"] .file-state, .queue [data-state="duplicate"] .file-state { color: var(--green); }
+  .queue [data-state="error"] .file-state { color: var(--error); }
+  progress {
+    display: block; width: 100%; height: 6px; margin-top: .5rem; border: 0; overflow: hidden;
+    border-radius: 8px; background: #e6ece4; color: var(--green); accent-color: var(--green);
+  }
+  progress::-webkit-progress-bar { background: #e6ece4; }
+  progress::-webkit-progress-value { background: var(--green); border-radius: 8px; }
+  progress::-moz-progress-bar { background: var(--green); border-radius: 8px; }
+  .panel .field { display: grid; gap: .45rem; margin: 1rem 0 .4rem; font-size: .88rem; font-weight: 650; }
+  #code {
+    min-width: 0; width: 100%; min-height: 2.85rem; padding: .55rem .75rem;
+    background: #fff; color: var(--ink); border: 1px solid #aab2a6; border-radius: .5rem;
+    font-family: ui-monospace, monospace; letter-spacing: .23em;
+  }
+  .help { color: var(--muted); font-size: .82rem; }
+  .button {
+    min-height: 2.65rem; padding: .55rem 1rem; border: 1px solid #b4c5b6;
+    border-radius: .5rem; background: var(--surface); color: var(--green); font-size: .9rem; font-weight: 700;
+  }
+  .button:hover:not(:disabled) { background: var(--green-soft); }
+  .primary { width: 100%; margin-top: 1rem; color: #fff; background: var(--green); border-color: var(--green); }
+  .primary:hover:not(:disabled) { background: #174631; }
+  .session { min-height: 2.7em; color: var(--muted); margin-top: .65rem; font-size: .84rem; overflow-wrap: anywhere; }
+  .session[data-error="true"] { color: var(--error); }
+  details { margin: 1.05rem 0 2.5rem; color: var(--muted); font-size: .84rem; }
+  summary { cursor: pointer; }
+  details p { margin: .55rem 0 0; }
+  @media (max-width: 42rem) {
+    .masthead .shell { min-height: 3.8rem; }
+    .workspace { grid-template-columns: minmax(0, 1fr); gap: .85rem; }
+    .page-intro { margin-bottom: 1.12rem; }
+    .drop { min-height: 10rem; }
+  }
+</style>
+<header class="masthead">
+  <div class="shell">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>开源阅读</div>
+    <button class="button" id="finish" type="button">结束传书</button>
+  </div>
+</header>
+<main class="shell">
+  <div class="page-intro">
+    <h1>Wi-Fi 传书</h1>
+    <p>保持 Kindle 和这台设备连接同一个 Wi-Fi。</p>
+  </div>
+  <form class="workspace" autocomplete="off">
+    <section class="panel" aria-labelledby="books-title">
+      <div class="panel-head">
+        <h2 id="books-title">书籍与书源</h2>
+        <span class="count" id="count" hidden></span>
+      </div>
+      <div class="drop" id="drop">
+        <span class="drop-icon" aria-hidden="true"></span>
+        <input class="visually-hidden" id="files" type="file" aria-label="书籍与书源" tabindex="-1"
+          accept=".txt,.epub,.fb2,.fbz,.fb2.zip,.zip,.mobi,.azw3,.pdf,.cbz,.html,.htm,.docx,.rtf,.json" multiple>
+        <button class="button" id="choose" type="button">选择文件</button>
+        <p>拖入书籍或书源 JSON，可同时上传多个文件</p>
+      </div>
+      <ol class="queue" id="queue" hidden></ol>
+    </section>
+    <section class="panel" aria-labelledby="access-title">
+      <h2 id="access-title">传到 Kindle</h2>
+      <label class="field" for="code">访问码</label>
+      <input id="code" type="text" required inputmode="numeric" pattern="[0-9]{8}" maxlength="8"
+        placeholder="8 位数字" aria-describedby="access-help">
+      <p class="help" id="access-help">访问码显示在 Kindle 的传书页面上。</p>
+      <button class="button primary" id="send" type="submit" disabled>开始上传</button>
+      <p class="session" id="session" role="status">请选择书籍或书源 JSON。</p>
+    </section>
+  </form>
+  <details>
+    <summary>支持的格式与大小</summary>
+    <p>书源支持单条或多条 JSON，最大 16 MiB。相同地址的规则将更新，请仅导入可信来源。</p>
+    <p>TXT 最大 256 MiB，FB2、FBZ、FB2.ZIP、HTML、DOCX 和 RTF 最大 16 MiB。MOBI 和 AZW3 原文件最大 512 MiB，支持流式转换的 UTF-8 书籍解压后文本须小于 256 MiB，其他书籍限制更低。EPUB 单章或固定版式单页的标记文件解压后最大 16 MiB。EPUB、PDF 和 CBZ 大小取决于 Kindle 的剩余空间和文件系统。</p>
+  </details>
+</main>
+<script>
+  const form = document.querySelector('form');
+  const code = document.querySelector('#code');
+  const files = document.querySelector('#files');
+  const choose = document.querySelector('#choose');
+  const drop = document.querySelector('#drop');
+  const queue = document.querySelector('#queue');
+  const count = document.querySelector('#count');
+  const session = document.querySelector('#session');
+  const send = document.querySelector('#send');
+  const finish = document.querySelector('#finish');
+  let entries = [];
+  let busy = false, ended = false;
+
+  function setMessage(text, error = false) {
+    session.textContent = text;
+    session.dataset.error = error;
+  }
+  function setControls() {
+    choose.disabled = files.disabled = code.disabled = finish.disabled = busy || ended;
+    send.disabled = busy || ended || !entries.some(entry => !entry.done);
+  }
+  function formatSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + ' KiB';
+    return (bytes / 1024 ** 2).toFixed(1) + ' MiB';
+  }
+  function element(tag, className, text) {
+    const result = document.createElement(tag);
+    if (className) result.className = className;
+    if (text) result.textContent = text;
+    return result;
+  }
+  function rowFor(file) {
+    const row = document.createElement('li');
+    const extension = file.name.split('.').pop();
+    const kind = extension !== file.name ? extension.slice(0, 5).toUpperCase() : '文件';
+    const content = document.createElement('div');
+    const name = element('div', 'file-name', file.name);
+    name.title = file.name;
+    const info = element('div', 'file-info');
+    const state = element('span', 'file-state');
+    const progress = document.createElement('progress');
+    progress.max = 100;
+    progress.value = 0;
+    progress.setAttribute('aria-label', file.name + ' 上传进度');
+    info.append(element('span', '', formatSize(file.size)), state);
+    content.append(name, info, progress);
+    row.append(element('span', 'file-kind', kind), content);
+    const entry = {file, row, state, progress, done: false};
+    setRow(entry, 'queued', '等待上传');
+    return entry;
+  }
+  function setRow(entry, state, text, percent = 0) {
+    entry.row.dataset.state = state;
+    entry.state.textContent = text;
+    entry.progress.value = percent;
+  }
+  function selectFiles(selection) {
+    if (busy || ended || !selection.length) return;
+    entries = Array.from(selection, rowFor);
+    queue.replaceChildren(...entries.map(entry => entry.row));
+    queue.hidden = count.hidden = false;
+    count.textContent = entries.length + ' 个';
+    setMessage('已选 ' + entries.length + ' 个文件。');
+    setControls();
+  }
+
+  choose.addEventListener('click', () => files.click());
+  files.addEventListener('change', () => {
+    selectFiles(files.files);
+    files.value = '';
+  });
+  drop.addEventListener('dragover', event => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = busy || ended ? 'none' : 'copy';
+    drop.dataset.over = !(busy || ended);
+  });
+  drop.addEventListener('dragleave', event => {
+    if (!drop.contains(event.relatedTarget)) drop.dataset.over = false;
+  });
+  drop.addEventListener('drop', event => {
+    event.preventDefault();
+    drop.dataset.over = false;
+    selectFiles(event.dataTransfer.files);
+  });
+
+  function upload(entry) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.upload.addEventListener('progress', event => {
+        if (!event.lengthComputable || !event.total) return;
+        const percent = Math.min(99, Math.floor(event.loaded * 100 / event.total));
+        setRow(entry, 'uploading', '上传中 ' + percent + '%', percent);
+      });
+      xhr.upload.addEventListener('load', () => {
+        setRow(entry, 'importing', '正在导入书架', 100);
+        setMessage('文件已传完，Kindle 正在导入。');
+      });
+      xhr.addEventListener('load', () => resolve(xhr));
+      xhr.addEventListener('error', () => reject(new Error('连接中断')));
+      xhr.open('POST', '/upload?' + new URLSearchParams({name: entry.file.name}));
+      xhr.setRequestHeader('X-Kindle-Code', code.value);
+      xhr.send(entry.file);
+    });
+  }
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (busy || ended || !entries.some(entry => !entry.done)) return;
+    busy = true;
+    setControls();
+    const pending = entries.filter(entry => !entry.done);
+    try {
+      for (const [index, entry] of pending.entries()) {
+        setMessage('正在传第 ' + (index + 1) + ' / ' + pending.length + ' 个文件。');
+        setRow(entry, 'uploading', '上传中 0%');
+        let reply;
+        try {
+          reply = await upload(entry);
+          if (reply.status === 200) {
+            const result = JSON.parse(reply.responseText);
+            entry.done = true;
+            if (result.sources) {
+              const summary = '书源 · 新增 ' + result.added + ' · 更新 ' + result.updated +
+                ' · 未变 ' + result.unchanged + ' · 跳过 ' + result.skipped;
+              setRow(entry, 'added', summary, 100);
+              continue;
+            }
+            setRow(entry, result.added ? 'added' : 'duplicate', result.added ? '已加入书架' : '已在书架', 100);
+            continue;
+          }
+          const error = reply.responseText || '上传失败';
+          setRow(entry, 'error', error);
+          if (reply.status === 403 || reply.status === 410) {
+            ended = reply.status === 410;
+            setMessage(error, true);
+            return;
+          }
+        } catch {
+          setRow(entry, 'error', '上传中断，请重试');
+          setMessage('上传中断，请检查连接后重试。', true);
+          return;
+        }
+      }
+      const failed = entries.filter(entry => !entry.done).length;
+      setMessage(failed ? '已完成 ' + (entries.length - failed) + ' 个，' + failed + ' 个失败。' :
+        '已完成。书籍在书架中查看，书源在「搜书 → 书源管理」中查看。', failed > 0);
+    } finally {
+      busy = false;
+      setControls();
+    }
+  });
+
+  finish.addEventListener('click', async () => {
+    if (busy || ended || !code.reportValidity()) return;
+    busy = true;
+    setControls();
+    try {
+      const reply = await fetch('/finish', {method: 'POST', headers: {'X-Kindle-Code': code.value}});
+      if (reply.ok || reply.status === 410) {
+        ended = true;
+        setMessage('传书已结束，可以关闭页面。');
+      } else {
+        setMessage(await reply.text() || '无法结束传书。', true);
+      }
+    } catch {
+      setMessage('连接已断开，请在 Kindle 上确认。', true);
+    } finally {
+      busy = false;
+      setControls();
+    }
+  });
+</script>
+</html>

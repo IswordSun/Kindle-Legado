@@ -1,0 +1,42 @@
+--- a/source/fitz/draw-edge.c
++++ b/source/fitz/draw-edge.c
+@@ -45 +45 @@
+-	int xdir, ydir; /* -1 or +1 */
++	int xdir, ydir; /* x direction and signed winding (summed for coincident edges) */
+@@ -284 +284,9 @@
+-	return a->y - b->y;
++	/* Identical stepping state means identical intersections on every
++	   scanline. Order by y first, then group such edges independently
++	   of winding direction. */
++	if (a->y != b->y) return a->y - b->y;
++	if (a->x != b->x) return a->x - b->x;
++	if (a->h != b->h) return a->h - b->h;
++	if (a->xmove != b->xmove) return a->xmove - b->xmove;
++	if (a->adj_up != b->adj_up) return a->adj_up - b->adj_up;
++	return a->xdir - b->xdir;
+@@ -288 +296 @@
+-sort_gel(fz_context *ctx, fz_gel *gel)
++sort_gel(fz_context *ctx, fz_gel *gel, int eofill)
+@@ -298,0 +307,17 @@
++
++		/* A single heavily retraced path can otherwise keep hundreds of
++		   thousands of coincident edges in the active list. Combine only
++		   within this paint operation, preserving the actual fill rule. */
++		k = 0;
++		for (i = 0; i < n; i = h)
++		{
++			int winding = a[i].ydir;
++			for (h = i + 1; h < n && cmpedge(a+i, a+h) == 0; ++h)
++				winding += a[h].ydir;
++			if (eofill ? (h - i) % 2 : winding)
++			{
++				a[k] = a[i];
++				a[k++].ydir = eofill ? 1 : winding;
++			}
++		}
++		gel->len = k;
+@@ -870 +895,3 @@
+-	sort_gel(ctx, gel);
++	sort_gel(ctx, gel, eofill);
++	if (!gel->len)
++		return;

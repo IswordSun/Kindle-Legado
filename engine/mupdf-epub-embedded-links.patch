@@ -1,0 +1,280 @@
+--- a/source/html/html-imp.h
++++ b/source/html/html-imp.h
+@@ -346,6 +346,7 @@
+ 	fz_storable storable;
+ 	fz_pool *pool; /* pool allocator for this html tree */
+ 	fz_html_box *root;
++	fz_xml_doc *fixed_xml; /* owns image map names for the laid-out tree */
+ } fz_html_tree;
+
+ typedef struct
+@@ -574,7 +575,11 @@
+ 	fz_html_flow *next;
+ 	union {
+ 		char text[1];
+-		fz_image *image;
++		struct {
++			fz_image *image;
++			fz_link *svg_links; /* normalized to the image bounds */
++			const char *usemap;
++		};
+ 	} content;
+ };
+
+--- a/source/html/html-parse.c
++++ b/source/html/html-parse.c
+@@ -271,6 +271,8 @@
+
+ 	int publisher_css;
+ 	int fixed_epub;
++	unsigned svg_links_remaining;
++	int has_image_maps;
+
+ 	int depth;
+ 	int depth_warned;
+@@ -301,7 +303,10 @@
+ 	{
+ 		fz_html_flow *next = flow->next;
+ 		if (flow->type == FLOW_IMAGE)
++		{
++			fz_drop_link(ctx, flow->content.svg_links);
+ 			fz_drop_image(ctx, flow->content.image);
++		}
+ 		flow = next;
+ 	}
+ }
+@@ -359,11 +364,16 @@
+ 	flow->markup_lang = lang;
+ }
+
+-static void add_flow_image(fz_context *ctx, fz_pool *pool, fz_html_box *top, fz_html_box *inline_box, fz_image *img)
++static fz_html_flow *add_flow_image(fz_context *ctx, fz_pool *pool, fz_html_box *top, fz_html_box *inline_box, fz_image *img)
+ {
+ 	fz_html_flow *flow = add_flow(ctx, pool, top, inline_box, FLOW_IMAGE, 0);
+ 	if (flow)
++	{
+ 		flow->content.image = fz_keep_image(ctx, img);
++		flow->content.svg_links = NULL;
++		flow->content.usemap = NULL;
++	}
++	return flow;
+ }
+
+ static void add_flow_anchor(fz_context *ctx, fz_pool *pool, fz_html_box *top, fz_html_box *inline_box)
+@@ -725,14 +735,30 @@
+ }
+
+ static fz_image *load_svg_image(fz_context *ctx, fz_archive *zip, const char *base_uri,
+-	fz_xml_doc *xmldoc, fz_xml *node)
++	fz_xml_doc *xmldoc, fz_xml *node, fz_link **links, unsigned *limit)
+ {
+ 	fz_image *img = NULL;
+ #if FZ_ENABLE_SVG
++	fz_display_list *list = NULL;
++	float w, h;
++	fz_var(list);
+ 	fz_try(ctx)
+-		img = fz_new_image_from_svg_xml(ctx, xmldoc, node, base_uri, zip);
++	{
++		list = fz_new_display_list_from_svg_xml_with_links(ctx, xmldoc, node, base_uri, zip, &w, &h,
++			*limit ? links : NULL, *limit, 4096);
++		img = fz_new_image_from_display_list(ctx, w, h, list);
++		for (fz_link *link = *links; link; link = link->next)
++		{
++			link->rect = fz_transform_rect(link->rect, fz_scale(1 / w, 1 / h));
++			(*limit)--;
++		}
++	}
++	fz_always(ctx)
++		fz_drop_display_list(ctx, list);
+ 	fz_catch(ctx)
+ 	{
++		fz_drop_link(ctx, *links);
++		*links = NULL;
+ 		fz_ignore_error(ctx);
+ 		fz_warn(ctx, "html: cannot load embedded svg document");
+ 	}
+@@ -740,12 +766,11 @@
+ 	return img;
+ }
+
+-static void generate_image(fz_context *ctx, fz_html_box *box, fz_image *img, struct genstate *g)
+-{
+-	fz_html_box *flow;
++static void generate_image(fz_context *ctx, fz_html_box *box, fz_image *img, struct genstate *g,
++	const char *usemap, fz_link **links)
++{
++	fz_html_box *flow = find_flow_encloser(ctx, box);
+ 	fz_pool *pool = g->pool;
+-
+-	flow = find_flow_encloser(ctx, box);
+
+ 	flush_space(ctx, flow, 0, g);
+
+@@ -756,18 +781,20 @@
+ 	}
+ 	else
+ 	{
+-		fz_try(ctx)
+-		{
+-			add_flow_sbreak(ctx, pool, flow, box);
+-			add_flow_image(ctx, pool, flow, box, img);
+-			add_flow_sbreak(ctx, pool, flow, box);
+-		}
+-		fz_always(ctx)
+-		{
+-			fz_drop_image(ctx, img);
+-		}
+-		fz_catch(ctx)
+-			fz_rethrow(ctx);
++		fz_html_flow *image_flow;
++		add_flow_sbreak(ctx, pool, flow, box);
++		image_flow = add_flow_image(ctx, pool, flow, box, img);
++		if (image_flow)
++		{
++			image_flow->content.usemap = usemap;
++			if (usemap && strchr(usemap, '#')) g->has_image_maps = 1;
++			if (links)
++			{
++				image_flow->content.svg_links = *links;
++				*links = NULL;
++			}
++		}
++		add_flow_sbreak(ctx, pool, flow, box);
+ 	}
+
+ 	g->at_bol = 0;
+@@ -789,6 +816,7 @@
+ {
+ 	fz_html *html = (fz_html *)stor;
+ 	fz_drop_html_box(ctx, html->tree.root);
++	fz_drop_xml(ctx, html->tree.fixed_xml);
+ 	fz_drop_pool(ctx, html->tree.pool);
+ }
+
+@@ -1310,13 +1338,14 @@
+ 	return this_box;
+ }
+
+-static void gen2_image_common(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node, fz_image *img, int display, fz_css_style *style)
++static void gen2_image_common(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node, fz_image *img, int display, fz_css_style *style, fz_link **links)
+ {
+ 	fz_css_style local_style = *style;
+ 	fz_html_box *img_block_box;
+ 	fz_html_box *img_inline_box;
+
+ 	int w, h;
++	const char *usemap = g->fixed_epub ? fz_xml_att(node, "usemap") : NULL;
+ 	const char *w_att = fz_xml_att(node, "width");
+ 	const char *h_att = fz_xml_att(node, "height");
+
+@@ -1338,24 +1367,32 @@
+ 		local_style.width.unit = N_LENGTH;
+ 	}
+
+-	if (display == DIS_INLINE || display == DIS_INLINE_BLOCK)
+-	{
+-		root_box = find_inline_context(ctx, g, root_box);
+-		img_inline_box = new_box(ctx, g, node, BOX_INLINE, &local_style);
+-		append_box(ctx, root_box, img_inline_box);
+-		generate_image(ctx, img_inline_box, img, g);
+-	}
+-	else
+-	{
+-		root_box = find_block_context(ctx, root_box);
+-		img_block_box = new_box(ctx, g, node, BOX_BLOCK, &local_style);
+-		append_box(ctx, root_box, img_block_box);
+-
+-		root_box = find_inline_context(ctx, g, img_block_box);
+-		img_inline_box = new_box(ctx, g, NULL, BOX_INLINE, &local_style);
+-		append_box(ctx, root_box, img_inline_box);
+-		generate_image(ctx, img_inline_box, img, g);
+-	}
++	fz_try(ctx)
++	{
++		if (display == DIS_INLINE || display == DIS_INLINE_BLOCK)
++		{
++			root_box = find_inline_context(ctx, g, root_box);
++			img_inline_box = new_box(ctx, g, node, BOX_INLINE, &local_style);
++			append_box(ctx, root_box, img_inline_box);
++			generate_image(ctx, img_inline_box, img, g, usemap, links);
++		}
++		else
++		{
++			root_box = find_block_context(ctx, root_box);
++			img_block_box = new_box(ctx, g, node, BOX_BLOCK, &local_style);
++			append_box(ctx, root_box, img_block_box);
++
++			root_box = find_inline_context(ctx, g, img_block_box);
++			img_inline_box = new_box(ctx, g, NULL, BOX_INLINE, &local_style);
++			append_box(ctx, root_box, img_inline_box);
++			generate_image(ctx, img_inline_box, img, g, usemap, links);
++		}
++	}
++	fz_always(ctx)
++		fz_drop_image(ctx, img);
++	fz_catch(ctx)
++		fz_rethrow(ctx);
++
+ }
+
+ static void gen2_image_html(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node, int display, fz_css_style *style)
+@@ -1364,7 +1401,7 @@
+ 	if (src)
+ 	{
+ 		fz_image *img = load_html_image(ctx, g->zip, g->base_uri, src);
+-		gen2_image_common(ctx, g, root_box, node, img, display, style);
++		gen2_image_common(ctx, g, root_box, node, img, display, style, NULL);
+ 	}
+ }
+
+@@ -1376,14 +1413,21 @@
+ 	if (src && src[0] == '#')
+ 	{
+ 		fz_image *img = fz_tree_lookup(ctx, g->images, src+1);
+-		gen2_image_common(ctx, g, root_box, node, fz_keep_image(ctx, img), display, style);
++		gen2_image_common(ctx, g, root_box, node, fz_keep_image(ctx, img), display, style, NULL);
+ 	}
+ }
+
+ static void gen2_image_svg(fz_context *ctx, struct genstate *g, fz_html_box *root_box, fz_xml *node, int display, fz_css_style *style)
+ {
+-	fz_image *img = load_svg_image(ctx, g->zip, g->base_uri, g->xml, node);
+-	gen2_image_common(ctx, g, root_box, node, img, display, style);
++	fz_link *links = NULL;
++	fz_image *img = load_svg_image(ctx, g->zip, g->base_uri, g->xml, node, &links, &g->svg_links_remaining);
++	fz_var(links);
++	fz_try(ctx)
++		gen2_image_common(ctx, g, root_box, node, img, display, style, &links);
++	fz_always(ctx)
++		fz_drop_link(ctx, links);
++	fz_catch(ctx)
++		fz_rethrow(ctx);
+ }
+
+ static int get_heading_from_tag(fz_context *ctx, struct genstate *g, const char *tag)
+@@ -2153,6 +2197,7 @@
+ 	g.styles = NULL;
+ 	g.publisher_css = publisher_css;
+ 	g.fixed_epub = flavor == FZ_HTML_FLAVOR_FIXED_EPUB;
++	g.svg_links_remaining = g.fixed_epub ? 256 : 0;
+ 	g.depth = 0;
+
+ 	if (metadata)
+@@ -2309,6 +2354,8 @@
+ 				}
+ 			}
+ 		}
++		if (g.has_image_maps)
++			tree->fixed_xml = fz_keep_xml(ctx, xml);
+ 	}
+ 	fz_always(ctx)
+ 	{
+@@ -2467,6 +2514,7 @@
+ 		tree = fz_pool_alloc(ctx, pool, size);
+ 		FZ_INIT_STORABLE(tree, 1, drop);
+ 		tree->pool = pool;
++		tree->fixed_xml = NULL;
+ 	}
+ 	fz_catch(ctx)
+ 	{
