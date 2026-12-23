@@ -547,6 +547,9 @@ int main(int argc, char **argv) {
     kl_core_font *font = kl_core_font_open_plain(argv[1], 24);
     assert(font);
     menu_text_contrast(font);
+    /* Library viewport below the status bar on the smallest panel. */
+    test_keyboard(font, 600, 800 - kl_core_ui_unit(600, 64));
+    test_keyboard(font, 800, 600 - kl_core_ui_unit(800, 64));
     int profiles[][2] = {{600,800}, {758,1024}, {1072,1448}, {1236,1648}, {1264,1680},
                          {1272,1696}, {1404,1872}, {1860,2480}, {1986,2648}};
     for (size_t i = 0; i < sizeof(profiles)/sizeof(profiles[0]); ++i) {

@@ -42,7 +42,7 @@ case "$target" in
                       ui/{text_input,text_keyboard,status_view,clipboard}.c reader/selection.c; do
             sources+=("$core/$source")
         done
-        sources+=("$root/native/library.c" "$root/native/downloads.c" "$root/native/reader_settings.c"
+        sources+=("$root/native/library.c" "$root/native/shelf_controls.c" "$root/native/wifi_networks.c" "$root/native/wifi_picker.c" "$root/native/downloads.c" "$root/native/reader_settings.c"
                   "$root/native/app_settings.c" "$root/native/power.c" "$root/native/wallpaper.c" "$root/native/reviews.c"
                   "$root/native/reader_find.c" "$root/native/annotations.c" "$root/native/dictionary.c")
         output_name=kindle-legado

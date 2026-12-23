@@ -9,7 +9,8 @@ typedef enum {
     KL_CORE_TEXT_KEYBOARD_SUBMIT,KL_CORE_TEXT_KEYBOARD_HIDE,
     KL_CORE_TEXT_KEYBOARD_PREVIOUS,KL_CORE_TEXT_KEYBOARD_NEXT,KL_CORE_TEXT_KEYBOARD_PASTE,KL_CORE_TEXT_KEYBOARD_SHIFT
 } kl_core_text_keyboard_action_kind;
-enum { KL_CORE_TEXT_KEYBOARD_DAV = 1, KL_CORE_TEXT_KEYBOARD_UPPER = 2 };
+enum { KL_CORE_TEXT_KEYBOARD_DAV = 1, KL_CORE_TEXT_KEYBOARD_UPPER = 2,
+       KL_CORE_TEXT_KEYBOARD_SUBMIT_DISABLED = 4 };
 typedef struct {kl_core_text_keyboard_action_kind kind;size_t value;} kl_core_text_keyboard_action;
 typedef struct {
     kl_core_ui_box panel,composition,paste,hide,candidates[KL_CORE_TEXT_INPUT_CANDIDATES_PER_PAGE],previous,next;
