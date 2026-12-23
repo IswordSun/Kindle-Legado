@@ -11,7 +11,8 @@ Kindle XMigu（KFBJWI）已移出适配范围。Touch 2011 的 5.3.7.3，以及 
 1. 在电脑上解压 `kindle-legado-0.7.1-install.zip`。可用同目录的 `.zip.sha256` 校验压缩包。
 2. 把 `kindle-legado` 文件夹放到 Kindle USB 根目录，确认能看到 `kindle-legado/start.sh`。把包内的 `fonts/` 合并到同一个 USB 根目录，遇到同名文件时保留 Kindle 上已有的字体。使用 KUAL 时，把压缩包里的 `extensions/kindle-legado` 放进 USB 根目录的 `extensions`。使用文档入口时，把压缩包 `documents/` 里的 `开源阅读.sh` 和 `开源阅读恢复.sh` 复制到 Kindle 的 `documents/`。两个入口可以同时安装。
 3. 安全弹出 Kindle，从系统书库打开「开源阅读」，或在 KUAL 里点「Kindle-Legado 阅读」。退出时，到顶部「设置」点「退出应用」。若上次异常结束，可从书库打开「开源阅读恢复」，或在 KUAL 点「Kindle-Legado 恢复原厂界面」。
-4. 要导入书源，把 Legado 3.0 的 JSON 文件命名为 `sources.json`，放进 `kindle-legado/inbox/`，在应用里点「搜书」→「书源管理」→「导入书源」。
+
+**在线阅读（可选）**。Kindle-Legado 不内置或提供书源。要导入自己的 Legado 3.0 书源，请将 JSON 文件命名为 `sources.json`，放进 `kindle-legado/inbox/`，再点「搜书」→「书源管理」→「导入 / 订阅」→「本地文件」。阅读本地书无需导入书源。
 
 带开屏封面的版本将图片一并放在 `kindle-legado/assets/`。如果设备已安装 Mesquito 和 Scriptlets，可把随附的 `apps/tech.isword.legado/` 复制到 Kindle USB 根目录的 `apps/`。重新打开商店启动器后，可点「开源阅读」卡片。
 
