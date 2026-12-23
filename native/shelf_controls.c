@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "shelf_controls.h"
-#include "reader_chrome.h"
+#include "reader_controls.h"
+#include "display.h"
 #include "wifi_picker.h"
 #include "device/lipc.h"
 #include "device/network.h"
@@ -263,19 +264,46 @@ void kl_shelf_controls_poll(kl_shelf_controls *c) {
     }
 }
 
+typedef kl_core_ui_box box;
+enum { PANEL_HEIGHT = 476 };
 typedef struct {
-    int bottom, separator, middle, left, right, minus, plus, inset;
+    box card, row[LIGHT+1], track[BLUETOOTH+1], slider, less, value, more;
+    int bottom;
 } panel;
 
-static panel layout(int w) {
-    int inset = kl_core_ui_unit(w, 48);
-    return (panel){kl_core_ui_unit(w, 476), kl_core_ui_unit(w, 310), kl_core_ui_unit(w, 375),
-        kl_core_ui_unit(w, 340), w - kl_core_ui_unit(w, 242), kl_core_ui_unit(w, 275),
-        w - kl_core_ui_unit(w, 176), inset};
+/* Shelf boxes start below the status bar. Leave the complete action row
+   visible on tall screens, otherwise end in the gap below the recent card. */
+int kl_shelf_panel_bottom(int w, box recent, box action) {
+    int bar = kl_shelf_bar_height(w), normal = kl_core_ui_unit(w, PANEL_HEIGHT);
+    int bottom = bar + recent.y + recent.h + kl_core_ui_unit(w, 7);
+    if (!recent.w || bar + action.y >= normal + kl_core_ui_unit(w, 20) ||
+        bottom < kl_core_ui_unit(w, 400)) return normal;
+    return bottom;
 }
 
-static int switch_center(int w, panel a, int count, int index) {
-    return a.inset + (2*index+1)*((w-2*a.inset)/count)/2;
+static panel layout(const kl_shelf_controls *c, int w) {
+    int bar = kl_shelf_bar_height(w), inset = kl_core_ui_unit(w, 35);
+    int top = bar + kl_core_ui_unit(w, 17), left = kl_core_ui_unit(w, 60);
+    panel a = {.bottom = c->panel_bottom ? c->panel_bottom : kl_core_ui_unit(w, PANEL_HEIGHT)};
+    a.card = (box){inset, top, w - 2*inset, a.bottom - bar - top};
+    int radios = c->has_bluetooth ? 2 : 1;
+    int split = top + a.card.h * radios / (radios + 1);
+    int height = (split - top) / radios;
+    for (int i = 0; i < radios; ++i) {
+        a.row[i] = (box){left, top + i*height, w - 2*left, height};
+        a.track[i] = kl_switch_box(a.row[i], w);
+    }
+    a.row[LIGHT] = (box){left, split, w - 2*left, a.bottom - bar - split};
+    box controls = a.row[LIGHT];
+    controls.y += controls.h/2 - kl_core_ui_unit(w, 42);
+    controls.h = kl_core_ui_unit(w, 84);
+    a.slider = kl_slider_box(controls, w);
+    kl_stepper_boxes(controls, w, &a.less, &a.value, &a.more);
+    return a;
+}
+
+static int inside(box b, int x, int y) {
+    return x >= b.x && x < b.x+b.w && y >= b.y && y < b.y+b.h;
 }
 
 int kl_shelf_controls_touch(kl_shelf_controls *c, int w, int x, int y, int ex, int ey) {
@@ -306,50 +334,54 @@ int kl_shelf_controls_touch(kl_shelf_controls *c, int w, int x, int y, int ex, i
         else if (choice == PICK_CONNECT || choice == PICK_CREATE) start(c, JOIN, choice == PICK_CREATE);
         return 1;
     }
-    panel a = layout(w);
+    panel a = layout(c, w);
     if ((dy <= -bar && -dy > dx) || (tap && (y < bar || y >= a.bottom-bar))) {
         kl_shelf_controls_back(c);
         return 1;
     }
     if (c->job) return 1;
-    if (tap && y >= bar && y < a.separator && x >= a.inset && x < w-a.inset) {
-        int count = c->has_bluetooth ? 2 : 1;
-        enum control action = (x-a.inset)*count/(w-2*a.inset);
-        int cx = switch_center(w, a, count, action);
-        if (action == WIFI && y >= kl_core_ui_unit(w, 232)) {
-            c->picker = calloc(1, sizeof(*c->picker));
-            if (!c->picker) c->notice = "可用内存不足";
-            else if (state(&c->current, WIFI) == 1) start(c, SCAN, 0);
-            c->dirty = 1;
-            return 1;
-        }
-        /* Keep the gaps inert. A misplaced tap must not cut the connection. */
-        if (abs(cx-x) > kl_core_ui_unit(w,112) || y < kl_core_ui_unit(w,82)) return 1;
-        int on = state(&c->current, action);
+    if (tap && inside(c->network_button, x, y) && inside(c->network_button, ex, ey)) {
+        c->picker = calloc(1, sizeof(*c->picker));
+        if (!c->picker) c->notice = "可用内存不足";
+        else if (state(&c->current, WIFI) == 1) start(c, SCAN, 0);
+        c->dirty = 1;
+        return 1;
+    }
+    /* Only the switch changes radio power. Leave a gap to the network button. */
+    for (int i = WIFI; tap && i <= BLUETOOTH; ++i) {
+        if (!a.track[i].w) continue;
+        box hit = a.row[i];
+        int pad = kl_core_ui_unit(w, 16);
+        hit.x = a.track[i].x - pad;
+        hit.w = a.track[i].w + 2*pad;
+        if (!inside(hit, x, y) || !inside(hit, ex, ey)) continue;
+        int on = state(&c->current, i);
         if (on < 0) start(c, SAMPLE, 0);
-        else start(c, action, !on);
-    } else if (y >= a.separator && y < a.bottom-bar && abs(dy) < bar) {
-        kl_core_frontlight light = c->current.light;
-        int target = light.level, radius = kl_core_ui_unit(w, 44);
-        if (!light.max) start(c, SAMPLE, 0);
-        else {
-            if (tap && abs(x-a.minus) <= radius) --target;
-            else if (tap && abs(x-a.plus) <= radius) ++target;
-            else if (x > a.minus+radius && x < a.plus-radius) {
-                int range = a.right-a.left, pos = ex-a.left;
-                target = pos <= 0 ? 0 : pos >= range ? light.max : (pos*light.max+range/2)/range;
-            }
-            if (target >= 0 && target <= light.max && target != light.level) start(c, LIGHT, target);
+        else start(c, i, !on);
+        return 1;
+    }
+    if (inside(a.row[LIGHT], x, y) && abs(dy) < bar) {
+        kl_core_frontlight f = c->current.light;
+        int target = f.level, pad = kl_core_ui_unit(w, 29)/2;
+        if (!f.max) {
+            if (tap) start(c, SAMPLE, 0);
+        } else if (tap && inside(a.less, x, y) && inside(a.less, ex, ey)) --target;
+        else if (tap && inside(a.more, x, y) && inside(a.more, ex, ey)) ++target;
+        else if (x >= a.slider.x-pad && x < a.slider.x+a.slider.w+pad) {
+            int span = a.slider.w-1, pos = ex-a.slider.x;
+            target = pos <= 0 ? 0 : pos >= span ? f.max : (pos*f.max+span/2)/span;
         }
+        if (target >= 0 && target <= f.max && target != f.level) start(c, LIGHT, target);
     }
     return 1;
 }
 
 static void chevron(painter *p, int y, int direction) {
-    int x = p->w/2, half = kl_core_ui_unit(p->w, 26);
-    int rise = kl_core_ui_unit(p->w, 6), t = kl_core_ui_unit(p->w, 4);
-    stroke(p, x-half, y-direction*rise, x, y+direction*rise, 0, t);
-    stroke(p, x, y+direction*rise, x+half, y-direction*rise, 0, t);
+    int x = p->w/2, half = kl_core_ui_unit(p->w, 19);
+    int rise = kl_core_ui_unit(p->w, 5), t = kl_core_ui_unit(p->w, 3);
+    if (t < 2) t = 2;
+    stroke(p, x-half, y-direction*rise, x, y+direction*rise, 24, t);
+    stroke(p, x, y+direction*rise, x+half, y-direction*rise, 24, t);
 }
 
 /* Supersampled monochrome glyphs in a common -32..32 box. */
@@ -397,81 +429,73 @@ static void icon(painter *p, enum control id, int cx, int cy, int size, int gray
     }
 }
 
-/* Reserve the arrow before truncating, then center the complete caption. */
-static int wifi_caption(painter *p, kl_core_ui_box box, const char *name) {
-    int gap=kl_core_ui_unit(p->w,16), r=kl_core_ui_unit(p->w,10);
-    int limit=box.w-3*gap-r, used=0, clipped=0;
-    int ellipsis=kl_core_font_advance(p->font,0x2026);
-    size_t len=strlen(name), at=0, end=0;
-    while (at<len) {
-        uint32_t cp;
-        if (kl_core_utf8_next(name,len,&at,&cp)) return -1;
-        int width=kl_core_font_advance(p->font,cp);
-        if (width<0) return -1;
-        used+=width;
-        if (used>limit) break;
-        if (used+ellipsis<=limit) { end=at; clipped=used+ellipsis; }
-    }
-    char shortened[KL_SSID_SIZE+sizeof("…")];
-    if (used>limit) {
-        if (end+sizeof("…")>sizeof(shortened)) return -1;
-        memcpy(shortened,name,end);
-        memcpy(shortened+end,"…",sizeof("…"));
-        name=shortened;
-        used=clipped;
-    }
-    box.x+=(box.w-used-gap-r)/2;
-    box.w=used;
-    int x=box.x+used+gap, y=box.y+box.h/2, t=kl_core_ui_unit(p->w,4);
-    stroke(p,x,y-r,x+r,y,0,t);
-    stroke(p,x+r,y,x,y+r,0,t);
-    return label(p,box,name,0,0);
+static int draw_network_button(kl_shelf_controls *c, painter *p, box row, box track) {
+    int w = p->w;
+    const char *name = *c->current.ssid ? c->current.ssid : "选择网络";
+    if (c->job && c->job->action == WIFI) name = "切换中…";
+    int width = kl_reader_text_width(p->font, name);
+    if (width < 0) return -1;
+    width += kl_core_ui_unit(w, 84);
+    int right = track.x - kl_core_ui_unit(w, 55);
+    int limit = right - row.x - kl_core_ui_unit(w, 233);
+    if (width > limit) width = limit;
+    int height = kl_core_ui_unit(w, 62);
+    box button = {right-width, row.y + row.h/2 - height/2, width, height};
+    c->network_button = button;
+    rounded(p, button, kl_core_ui_unit(w, 14), 237);
+    box text = button, arrow = button;
+    text.x += kl_core_ui_unit(w, 22);
+    text.w -= kl_core_ui_unit(w, 72);
+    arrow.x = right - kl_core_ui_unit(w, 47);
+    arrow.w = kl_core_ui_unit(w, 38);
+    kl_draw_toc_disclosure(p, arrow, w, 1);
+    return kl_ellipsized_label(p, text, name, 1, 22);
 }
 
 static int draw_panel(kl_shelf_controls *c, painter *p) {
-    static const char *const names[] = {"Wi-Fi", "蓝牙"};
+    static const char *const names[] = {"Wi-Fi", "蓝牙", "亮度"};
     int w = p->w, bar = kl_shelf_bar_height(w);
-    panel a = layout(w);
-    fill(p, (kl_core_ui_box){0,bar,w,a.bottom-bar}, 255);
-    int count = c->has_bluetooth ? 2 : 1;
-    int diameter = kl_core_ui_unit(w, 132), top = kl_core_ui_unit(w, 100);
-    int cy = top+diameter/2;
-    if (kl_core_font_size(p->font, kl_core_ui_text_size(w, 35))) return -1;
-    for (int i = 0; i < count; ++i) {
-        int span = (w-2*a.inset)/count, left = a.inset+i*span, cx = switch_center(w, a, count, i);
-        int on = state(&c->current, i);
-        rounded(p, (kl_core_ui_box){cx-diameter/2,top,diameter,diameter}, diameter/2, on==1?0:224);
-        icon(p, i, cx, cy, kl_core_ui_unit(w, 68), on==1?255:on<0?136:0);
-        const char *name = c->job && c->job->action == (enum control)i ? "切换中…" : names[i];
-        kl_core_ui_box caption = {left,top+diameter,span,a.separator-top-diameter};
-        if (i == WIFI) {
-            if (*c->current.ssid && (!c->job || c->job->action != WIFI)) name = c->current.ssid;
-            if (wifi_caption(p, caption, name)) return -1;
-        } else if (label(p, caption, name, 1, 0)) return -1;
+    panel a = layout(c, w);
+    fill(p, (box){0,bar,w,a.bottom-bar}, 247);
+    fill(p, (box){0,bar,w,1}, 214);
+    rounded(p, a.card, kl_core_ui_unit(w, 23), 255);
+    if (kl_core_font_size(p->font, kl_core_ui_text_size(w, 32))) return -1;
+    for (int i = WIFI; i <= LIGHT; ++i) {
+        box row = a.row[i];
+        if (!row.w) continue;
+        int y = row.y + row.h/2;
+        if (i != WIFI) fill(p, (box){row.x,row.y,row.w,1}, 220);
+        icon(p, i, row.x+kl_core_ui_unit(w,25), y, kl_core_ui_unit(w,i==LIGHT ? 45 : 43), 22);
+        box title = {row.x+kl_core_ui_unit(w,67),row.y,kl_core_ui_unit(w,150),row.h};
+        if (label(p, title, names[i], 0, 22)) return -1;
+        if (i == LIGHT) break;
+        int busy = c->job && c->job->action == (enum control)i;
+        kl_draw_switch(p, a.track[i], busy ? -1 : state(&c->current, i));
+        if (i == WIFI && draw_network_button(c, p, row, a.track[i])) return -1;
+        if (i == BLUETOOTH && busy) {
+            box status = {a.track[i].x-kl_core_ui_unit(w,210),row.y,kl_core_ui_unit(w,180),row.h};
+            if (label(p, status, "切换中…", 1, 22)) return -1;
+        }
     }
-    fill(p, (kl_core_ui_box){a.inset,a.separator,w-2*a.inset,kl_core_ui_unit(w,2)}, 200);
-    int y = a.middle, r = kl_core_ui_unit(w, 15), t = kl_core_ui_unit(w, 4);
-    icon(p, LIGHT, a.inset+kl_core_ui_unit(w,44), y, kl_core_ui_unit(w,56), 0);
-    if (label(p, (kl_core_ui_box){a.inset+kl_core_ui_unit(w,88),y-bar/2,kl_core_ui_unit(w,100),bar},
-              "亮度", 1, 0)) return -1;
     kl_core_frontlight f = c->current.light;
     if (f.max > 0) {
-        stroke(p, a.minus-r, y, a.minus+r, y, 0, t);
-        stroke(p, a.plus-r, y, a.plus+r, y, 0, t);
-        stroke(p, a.plus, y-r, a.plus, y+r, 0, t);
-        int thumb = a.left+(a.right-a.left)*f.level/f.max;
-        rounded(p, (kl_core_ui_box){a.left,y-t,a.right-a.left,2*t}, t, 207);
-        rounded(p, (kl_core_ui_box){a.left,y-t,thumb-a.left,2*t}, t, 0);
-        rounded(p, (kl_core_ui_box){thumb-r,y-r,2*r,2*r}, r, 0);
+        int filled = f.level * (a.slider.w-1) / f.max;
+        kl_draw_reader_slider(p, a.slider.x, a.row[LIGHT].y+a.row[LIGHT].h/2, a.slider.w, filled);
         char value[8];
         snprintf(value, sizeof(value), "%d", f.level);
-        if (label(p, (kl_core_ui_box){a.plus+3*r,y-bar/2,w-a.inset-a.plus-3*r,bar}, value, 1, 0)) return -1;
-    } else if (label(p, (kl_core_ui_box){a.left,y-bar/2,a.right-a.left,bar},
-                     c->job && c->job->action != PERIODIC ? "读取中…" : "不可用", 1, 0)) return -1;
+        if (kl_draw_stepper(p, a.less, a.value, a.more, value, f.level>0, f.level<f.max)) return -1;
+    } else {
+        box status = a.row[LIGHT];
+        int width = kl_core_ui_unit(w, 200);
+        status.x += status.w - width;
+        status.w = width;
+        if (label(p, status, c->job && c->job->action != PERIODIC ? "读取中…" : "不可用", 1, 22)) return -1;
+    }
+    int inset = kl_core_ui_unit(w, 48);
     if (kl_core_font_size(p->font, kl_core_ui_text_size(w, 28)) ||
-        label(p, (kl_core_ui_box){a.inset,a.bottom-bar,w/2-a.inset*2,bar}, c->notice, 0, 0)) return -1;
+        label(p, (box){inset,a.bottom-bar,w/2-inset*2,bar}, c->notice, 0, 0)) return -1;
     chevron(p, a.bottom-bar/2, -1);
-    fill(p, (kl_core_ui_box){0,a.bottom-2,w,2}, 0);
+    fill(p, (box){0,a.bottom-2,w,2}, 182);
     return 0;
 }
 

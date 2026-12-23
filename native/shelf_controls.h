@@ -20,8 +20,11 @@ typedef struct {
     time_t minute, sample_minute;
     const char *notice;
     int open, visible, dirty, refresh, has_bluetooth;
+    int panel_bottom;
+    kl_core_ui_box network_button;
 } kl_shelf_controls;
 
+int kl_shelf_panel_bottom(int width, kl_core_ui_box recent, kl_core_ui_box action);
 void kl_shelf_controls_init(kl_shelf_controls *c);
 void kl_shelf_controls_back(kl_shelf_controls *c);
 void kl_shelf_controls_suspend(kl_shelf_controls *c);

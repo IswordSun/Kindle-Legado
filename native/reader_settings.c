@@ -295,14 +295,6 @@ static setting menu_setting(const kl_settings_menu *menu,const kl_core_reader *r
     return (setting){.key = -1};
 }
 
-static void control_boxes(kl_core_ui_box row,int w,kl_core_ui_box *less,kl_core_ui_box *value,kl_core_ui_box *more) {
-    int button = kl_core_ui_unit(w, 96);
-    int right = row.x + row.w, gap = kl_core_ui_unit(w, 12);
-    *more = (kl_core_ui_box){right-button,row.y+gap,button,row.h-2*gap};
-    *value = (kl_core_ui_box){right-2*button,row.y+gap,button,row.h-2*gap};
-    *less = (kl_core_ui_box){right-3*button,row.y+gap,button,row.h-2*gap};
-}
-
 static int is_switch(int key) {
     return key == PAGE_ANIMATION || key == LEFT_TAP_NEXT || key == WIFI || key == BLUETOOTH;
 }
@@ -326,45 +318,18 @@ static kl_core_ui_box segment(kl_core_ui_box group, int index) {
     return (kl_core_ui_box){left, group.y, group.x + group.w * (index + 1) / 3 - left, group.h};
 }
 
-static kl_core_ui_box switch_control(kl_core_ui_box row, int w) {
-    int height = row.h - 2 * kl_core_ui_unit(w, 15), max = kl_core_ui_unit(w, 52);
-    if (height > max) height = max;
-    return (kl_core_ui_box){row.x + row.w - 2 * height, row.y + (row.h - height) / 2, 2 * height, height};
-}
-
-static kl_core_ui_box slider_area(kl_core_ui_box row, int w) {
-    int left = row.x + kl_core_ui_unit(w, 200);
-    int right = row.x + row.w - kl_core_ui_unit(w, 324);
-    return (kl_core_ui_box){left, row.y, right - left, row.h};
-}
-
 static kl_core_ui_box flow_control(kl_core_ui_box row, int w, int right) {
     int width = (row.w - kl_core_ui_unit(w, 52)) / 2;
     return (kl_core_ui_box){right ? row.x + row.w - width : row.x, row.y, width, row.h};
 }
 
-static void draw_switch(painter *p, kl_core_ui_box track, int value) {
-    int inset = kl_core_ui_unit(p->w, 7), thumb = track.h - 2 * inset;
-    if (value >= 0) {
-        rounded(p, track, track.h / 2, value ? INK : 223);
-        int x = track.x + (value ? track.w - thumb - inset : inset);
-        kl_core_ui_box knob = {x, track.y + inset, thumb, thumb};
-        if (value) rounded(p, knob, thumb / 2, 255);
-        else outline(p, knob, thumb / 2, 188);
-    } else {
-        outline(p, track, track.h / 2, 218);
-        int dot = kl_core_ui_unit(p->w, 9), center = track.x + track.w / 2;
-        rounded(p, (kl_core_ui_box){center - dot / 2, track.y + (track.h - dot) / 2, dot, dot}, dot / 2, 169);
-    }
-}
-
 static int draw_text_flow(painter *p, kl_core_ui_box row, const kl_core_reader_style *style) {
     kl_core_ui_box left = flow_control(row, p->w, 0), right = flow_control(row, p->w, 1);
-    kl_core_ui_box indent = switch_control(left, p->w), blanks = switch_control(right, p->w);
+    kl_core_ui_box indent = kl_switch_box(left, p->w), blanks = kl_switch_box(right, p->w);
     int line = kl_core_ui_unit(p->w, 2), inset = kl_core_ui_unit(p->w, 14);
     fill(p, (kl_core_ui_box){row.x + (row.w - line) / 2, row.y + inset, line, row.h - 2 * inset}, 212);
-    draw_switch(p, indent, style->indent);
-    draw_switch(p, blanks, style->skip_blank_lines);
+    kl_draw_switch(p, indent, style->indent);
+    kl_draw_switch(p, blanks, style->skip_blank_lines);
     int gap = kl_core_ui_unit(p->w, 10);
     left.w = indent.x - left.x - gap;
     right.w = blanks.x - right.x - gap;
@@ -393,8 +358,8 @@ static int draw_setting(painter *p, kl_core_ui_box row, setting s) {
         return 0;
     }
     if (is_switch(s.key)) {
-        kl_core_ui_box track = switch_control(row, p->w);
-        draw_switch(p, track, s.value);
+        kl_core_ui_box track = kl_switch_box(row, p->w);
+        kl_draw_switch(p, track, s.value);
         kl_core_ui_box state = {track.x - kl_core_ui_unit(p->w, 192), row.y, kl_core_ui_unit(p->w, 173), row.h};
         return label(p, state, s.display, 1, SECONDARY);
     }
@@ -419,7 +384,7 @@ static int draw_setting(painter *p, kl_core_ui_box row, setting s) {
     }
 
     if (has_slider(s) && s.max > s.min) {
-        kl_core_ui_box slider = slider_area(row, p->w);
+        kl_core_ui_box slider = kl_slider_box(row, p->w);
         int value = s.value < s.min ? s.min : s.value > s.max ? s.max : s.value;
         int filled = (value - s.min) * (slider.w - 1) / (s.max - s.min);
         kl_draw_reader_slider(p, slider.x, row.y + row.h / 2, slider.w, filled);
@@ -427,7 +392,7 @@ static int draw_setting(painter *p, kl_core_ui_box row, setting s) {
     char number[16];
     snprintf(number, sizeof(number), s.key == REFRESH_PAGES ? "%d 页" : "%d", s.value);
     kl_core_ui_box less, value, more;
-    control_boxes(row, p->w, &less, &value, &more);
+    kl_stepper_boxes(row, p->w, &less, &value, &more);
     return kl_draw_stepper(p, less, value, more, number, s.value > s.min, s.value < s.max);
 }
 
@@ -684,7 +649,7 @@ static settings_hit hit(const kl_settings_menu *menu,const kl_core_reader *reade
     setting s = menu_setting(menu,reader,display,i);
     kl_core_ui_box row = {g.rows.x, g.rows.y + i * g.height, g.rows.w, g.height};
     if (!s.display && has_slider(s) && s.max > s.min) {
-        kl_core_ui_box slider = slider_area(row, reader->width);
+        kl_core_ui_box slider = kl_slider_box(row, reader->width);
         int pad = kl_core_ui_unit(reader->width, 29) / 2;
         if (slide || (x >= slider.x - pad && x < slider.x + slider.w + pad)) {
             int span = slider.w - 1, dx = x - slider.x;
@@ -714,7 +679,7 @@ static settings_hit hit(const kl_settings_menu *menu,const kl_core_reader *reade
     if (s.key == FONT || (is_switch(s.key) && s.value >= 0)) return (settings_hit){.key = s.key};
     if (s.display) return (settings_hit){.key = -1};
     kl_core_ui_box less, value, more;
-    control_boxes(row, reader->width, &less, &value, &more);
+    kl_stepper_boxes(row, reader->width, &less, &value, &more);
     if (s.value > s.min && contains(less,x,y)) return (settings_hit){.key = s.key, .direction = -1};
     if (s.value < s.max && contains(more,x,y)) return (settings_hit){.key = s.key, .direction = 1};
     return (settings_hit){.key = -1};

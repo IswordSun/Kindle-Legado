@@ -107,13 +107,22 @@ read -r -a ft <<< "${FT_FLAGS:-$(pkg-config --cflags --libs freetype2)}"
   "-DKL_CORE_WIFI_GET=\"$work/get\"" "-DKL_CORE_WIFI_SET=\"$work/set\"" "-DKL_CORE_WIFI_INITCTL=\"$work/initctl\"" \
   '-DKL_CORE_WIFI_SOCKET="wlan"' '-DKL_CORE_WIFI_ADDRESS="address"' '-DKL_CORE_WIFI_OPERSTATE="operstate"' \
   -DKL_CORE_WIFI_TOTAL_MS=3600 -DKL_CORE_WIFI_OFF_MIN_MS=120 -DKL_CORE_WIFI_STABLE_MS=30 \
-  native/shelf_controls.c native/wifi_picker.c native/wifi_networks.c tests/shelf_controls.c \
+  native/reader_chrome.c native/shelf_controls.c native/wifi_picker.c native/wifi_networks.c tests/shelf_controls.c \
   native/core/ui/{status_view,text_keyboard,text_input,clipboard}.c \
   native/core/vendor/liblinebreak/{linebreak,linebreakdata,linebreakdef}.c native/core/reader/epub_hyphen.c \
   native/core/device/{frontlight,lipc,network,status}.c native/core/reader/{font,layout}.c \
   native/reader_script.c "${ft[@]}" -pthread -lm -o "$work/check"
 font=${1:-"$PWD/.build/native-deps/LXGWWenKai-Regular.ttf"}
 (cd "$work"
+ # On macOS, the first launch of a new script can exceed the 800 ms
+ # device deadline. Start the mocks once, keeping their logs separate.
+ if [[ $(uname) == Darwin ]]; then
+   mkdir preflight
+   (cd preflight
+    for mock in get set initctl wpa hash; do
+      "../$mock" --probe >/dev/null || :
+    done)
+ fi
  echo "Test AP" > current
  python3 -c 'import socket; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind("wlan")'
  echo 00:11:22:33:44:55 > address

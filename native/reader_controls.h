@@ -23,6 +23,42 @@ static inline void kl_draw_reader_dock(painter *p, kl_core_ui_box dock, int colu
         fill(p, (kl_core_ui_box){dock.x + i * cell, dock.y + 2 * gap, 1, dock.h - 4 * gap}, 207);
 }
 
+static inline void kl_stepper_boxes(kl_core_ui_box row, int w, kl_core_ui_box *less,
+                                    kl_core_ui_box *value, kl_core_ui_box *more) {
+    int button = kl_core_ui_unit(w, 96);
+    int right = row.x + row.w, gap = kl_core_ui_unit(w, 12);
+    *more = (kl_core_ui_box){right - button, row.y + gap, button, row.h - 2 * gap};
+    *value = (kl_core_ui_box){right - 2 * button, row.y + gap, button, row.h - 2 * gap};
+    *less = (kl_core_ui_box){right - 3 * button, row.y + gap, button, row.h - 2 * gap};
+}
+
+static inline kl_core_ui_box kl_switch_box(kl_core_ui_box row, int w) {
+    int height = row.h - 2 * kl_core_ui_unit(w, 15), max = kl_core_ui_unit(w, 52);
+    if (height > max) height = max;
+    return (kl_core_ui_box){row.x + row.w - 2 * height, row.y + (row.h - height) / 2, 2 * height, height};
+}
+
+static inline kl_core_ui_box kl_slider_box(kl_core_ui_box row, int w) {
+    int left = row.x + kl_core_ui_unit(w, 200);
+    int right = row.x + row.w - kl_core_ui_unit(w, 324);
+    return (kl_core_ui_box){left, row.y, right - left, row.h};
+}
+
+static inline void kl_draw_switch(painter *p, kl_core_ui_box track, int value) {
+    int inset = kl_core_ui_unit(p->w, 7), thumb = track.h - 2 * inset;
+    if (value >= 0) {
+        rounded(p, track, track.h / 2, value ? 22 : 223);
+        int x = track.x + (value ? track.w - thumb - inset : inset);
+        kl_core_ui_box knob = {x, track.y + inset, thumb, thumb};
+        if (value) rounded(p, knob, thumb / 2, 255);
+        else outline(p, knob, thumb / 2, 188);
+    } else {
+        outline(p, track, track.h / 2, 218);
+        int dot = kl_core_ui_unit(p->w, 9), center = track.x + track.w / 2;
+        rounded(p, (kl_core_ui_box){center - dot / 2, track.y + (track.h - dot) / 2, dot, dot}, dot / 2, 169);
+    }
+}
+
 static inline void kl_draw_reader_slider(painter *p, int x, int y, int width, int filled) {
     int height = kl_core_ui_unit(p->w, 8), thumb = kl_core_ui_unit(p->w, 29);
     rounded(p, (kl_core_ui_box){x, y - height / 2, width, height}, height / 2, 211);

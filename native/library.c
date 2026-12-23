@@ -3903,7 +3903,10 @@ static int draw_shelf(library *ui, painter *p, geometry g) {
         ui->page = grid.pages - 1;
         grid = arrange_shelf(g, ui);
     }
-    if (grid.recent.w && draw_recent(p, grid.recent, ui)) return -1;
+    if (grid.recent.w) {
+        ui->controls.panel_bottom = kl_shelf_panel_bottom(g.width, grid.recent, recent_action(grid.recent, g.width));
+        if (draw_recent(p, grid.recent, ui)) return -1;
+    }
 
     char heading[64];
     int query_active = ui->shelf_cache->query[0] != '\0';
@@ -6237,6 +6240,7 @@ static int present_library(library *ui, kl_core_eink *display, painter *screen_p
 
 static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry g, int scene) {
     ui->shelf_visible = ui->controls_visible = 0;
+    ui->controls.panel_bottom = 0;
     if (ui->comments.active) return kl_comments_draw(&ui->comments, font, display, 0, 0);
     painter full = {kl_core_eink_draw_page(display), g.width, (int)display->yres, (int)display->line_length, font};
     if (!full.c) return -1;

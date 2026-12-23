@@ -38,8 +38,10 @@ static void render(kl_shelf_controls *c, kl_core_font *font, int w, int h) {
     assert(pixels);
     memset(pixels, 127, (size_t)stride*h);
     painter p = {pixels,w,h,stride,font};
-    int bottom = c->picker ? h : c->open ? kl_core_ui_unit(w,476) : kl_shelf_bar_height(w);
+    int panel = c->panel_bottom ? c->panel_bottom : kl_core_ui_unit(w,476);
+    int bottom = c->picker ? h : c->open ? panel : kl_shelf_bar_height(w);
     assert(!kl_shelf_controls_draw(c,&p,34860));
+    if (c->open && !c->picker) assert(pixels[(bottom-1)*stride]==182);
     assert(c->minute == 581 && !c->dirty && kl_core_font_current_size(font)==38);
     for (int y=0;y<h;y++) for (int x=y>=bottom?0:w;x<stride;x++) assert(pixels[y*stride+x]==127);
     if (getenv("KL_RENDER")) {
@@ -116,9 +118,57 @@ static void check_status_refresh(kl_shelf_controls *c, kl_core_font *font) {
     assert(access("writes",F_OK)!=0);
 }
 
+static void open_picker(kl_shelf_controls *c, kl_core_font *font) {
+    render(c,font,1072,1448);
+    kl_core_ui_box button=c->network_button;
+    int x=button.x+button.w/2, y=button.y+button.h/2;
+    touch(c,x,y,x,y);
+    assert(c->picker);
+}
+
+static void check_panel_layout(kl_shelf_controls c, kl_core_font *font) {
+    /* The 3-column 1272x1696 shelf used to cut the resume button at y=476. */
+    kl_core_ui_box recent={48,106,1176,350}, action={1128,372,70,58};
+    c.panel_bottom=kl_shelf_panel_bottom(1272,recent,action);
+    assert(c.panel_bottom>64+recent.y+recent.h && c.panel_bottom<64+recent.y+recent.h+20);
+    render(&c,font,1272,1696);
+    /* The old collapse strip is now part of the brightness row. */
+    assert(kl_shelf_controls_touch(&c,1272,125,440,125,440) && c.open && !c.job);
+    assert(kl_shelf_controls_touch(&c,1272,636,480,636,480) && !c.open);
+    c.open=1;
+    recent.h=538;
+    action.y=560;
+    c.panel_bottom=kl_shelf_panel_bottom(1860,recent,action);
+    assert(c.panel_bottom<64+action.y);
+    render(&c,font,1860,2480);
+    c.panel_bottom=0;
+    int screens[][2]={{600,800},{758,1024},{1072,1448},{1236,1648},{1264,1680},
+                      {1272,1696},{1404,1872},{1860,2480},{1986,2648}};
+    strcpy(c.current.ssid,"0123456789ABCDEFGHIJKLMNOPQRSTUV");
+    for (size_t i=0;i<sizeof(screens)/sizeof(screens[0]);++i) {
+        for (int r=0;r<2;++r) {
+            int w=screens[i][r], h=screens[i][1-r];
+            render(&c,font,w,h);
+            kl_core_ui_box b=c.network_button;
+            assert(b.x>=kl_core_ui_unit(w,280) && b.w>0 &&
+                   b.x+b.w<=w-kl_core_ui_unit(w,210) && b.y>=kl_shelf_bar_height(w));
+        }
+    }
+    c.has_bluetooth=0;
+    c.current.status.bluetooth=-1;
+    c.current.status.wifi=KL_CORE_WIFI_OFF;
+    c.current.ssid[0]=0;
+    c.current.light=(kl_core_frontlight){0};
+    render(&c,font,600,800);
+    kl_core_ui_box b=c.network_button;
+    assert(kl_shelf_controls_touch(&c,600,b.x+2,b.y+2,b.x+2,b.y+2));
+    assert(c.picker && !c.job);
+    kl_shelf_controls_back(&c);
+}
+
 static void begin_slow_enable(kl_shelf_controls *c, kl_core_font *font) {
     assert(c->open && !c->picker && c->current.status.wifi==KL_CORE_WIFI_OFF);
-    touch(c,292,268,292,268);
+    open_picker(c,font);
     render(c,font,1072,1448);
     write_value("hold_enable",1);
     assert(kl_shelf_controls_touch(c,1072,910,240,910,240));
@@ -137,7 +187,7 @@ static void check_enable_interruption(kl_shelf_controls *c, kl_core_font *font) 
     wait_for_result(c);
     assert(!c->notice && c->current.status.wifi==KL_CORE_WIFI_CONNECTED);
     assert(size("scans")==scans);
-    touch(c,292,160,292,160);
+    touch(c,960,136,960,136);
     assert(!c->notice && c->current.flight==1);
 
     /* Sleep must stop the worker. A partial request cannot block the retry. */
@@ -149,10 +199,10 @@ static void check_enable_interruption(kl_shelf_controls *c, kl_core_font *font) 
     wait_for_result(c);
     touch(c,500,4,501,202);
     assert(c->current.status.wifi==KL_CORE_WIFI_OFF);
-    touch(c,292,160,292,160);
+    touch(c,960,136,960,136);
     assert(!c->notice && c->current.status.wifi==KL_CORE_WIFI_CONNECTED);
     assert(size("scans")==scans);
-    touch(c,292,160,292,160);
+    touch(c,960,136,960,136);
     assert(!c->notice && c->current.flight==1);
 }
 
@@ -185,18 +235,18 @@ int main(int argc, char **argv) {
     check_status_refresh(&c,font);
     touch(&c,500,4,501,202);
     assert(c.open && c.current.light.level==12 && c.current.light.max==24);
+    check_panel_layout(c,font);
     render(&c,font,1072,1448);
-    render(&c,font,600,800);
-    render(&c,font,758,1024);
-    render(&c,font,1236,1648);
-    render(&c,font,1448,1072);
     touch(&c,536,166,536,166);
-    assert(c.open && access("writes", F_OK) != 0);
+    touch(&c,880,136,880,136); /* gap between network name and switch */
+    touch(&c,150,246,150,246); /* Bluetooth label */
+    touch(&c,960,136,960,245); /* swipe across both switches */
+    assert(c.open && !c.picker && access("writes", F_OK) != 0);
     assert(!strcmp(c.current.ssid,"Test AP"));
     kl_shelf_controls long_name=c;
     strcpy(long_name.current.ssid,"0123456789ABCDEFGHIJKLMNOPQRSTUV");
     render(&long_name,font,758,1024);
-    touch(&c,292,268,292,268);
+    open_picker(&c,font);
     assert(c.picker && c.picker->list.count==4 && c.picker->list.items[3].saved);
     assert(!c.picker->list.items[1].saved && c.picker->list.items[1].security==KL_SECURITY_PSK);
     render(&c,font,600,800);
@@ -310,32 +360,32 @@ int main(int argc, char **argv) {
     touch(&c,100,112,100,112);
     assert(!c.picker && c.open);
     unlink("stuck");
-    touch(&c,292,160,292,160);
+    touch(&c,960,136,960,136);
     assert(c.current.flight==1 && c.current.status.wifi==KL_CORE_WIFI_OFF && c.current.status.bluetooth==1);
     check_enable_interruption(&c,font);
     bluetooth_bar(c, font);
     render(&c,font,1072,1448);
     off_t writes=size("writes");
     write_value("ignore",1);
-    touch(&c,780,160,780,160);
+    touch(&c,960,246,960,246);
     assert(c.current.flight==1 && c.current.status.bluetooth==1);
     assert(c.notice && !strcmp(c.notice,"蓝牙仍开启"));
     unlink("ignore");
-    touch(&c,780,160,780,160);
+    touch(&c,960,246,960,246);
     assert(!c.notice && c.current.flight==1 && c.current.status.bluetooth==0);
     write_value("late",1);
-    touch(&c,780,160,780,160);
+    touch(&c,960,246,960,246);
     assert(!c.notice && c.current.flight==1 && c.current.status.bluetooth==1);
     unlink("late");
     write_value("unreadable",1);
-    touch(&c,780,160,780,160);
+    touch(&c,960,246,960,246);
     assert(c.has_bluetooth && c.current.status.bluetooth==-1 && c.notice);
     unlink("unreadable");
     writes=size("writes");
-    touch(&c,780,160,780,160);
+    touch(&c,960,246,960,246);
     assert(!c.notice && c.current.status.bluetooth==1 && size("writes")==writes);
     quiet=size("writes");
-    touch(&c,292,268,292,268);
+    open_picker(&c,font);
     assert(c.picker && !c.picker->list.count && size("writes")==quiet);
     render(&c,font,1072,1448);
     touch(&c,910,240,910,240);
@@ -343,20 +393,23 @@ int main(int argc, char **argv) {
     kl_shelf_controls_back(&c);
     assert(c.open && !c.picker);
     assert(!c.current.flight && c.current.status.wifi==KL_CORE_WIFI_CONNECTED);
-    touch(&c,292,160,292,160);
+    touch(&c,960,136,960,136);
     assert(!c.notice && c.current.flight && c.current.status.wifi==KL_CORE_WIFI_OFF);
     assert(c.current.status.bluetooth==1);
     write_value("enable",0);
-    touch(&c,292,160,292,160);
+    touch(&c,960,136,960,136);
     assert(!c.notice && !c.current.flight && c.current.status.wifi==KL_CORE_WIFI_CONNECTED);
     assert(c.current.status.bluetooth==1);
-    touch(&c,895,375,895,375);
+    quiet=size("writes");
+    touch(&c,868,356,868,356); /* value, not a button */
+    assert(c.current.light.level==12 && size("writes")==quiet);
+    touch(&c,964,356,964,356);
     assert(c.current.light.level==13);
-    touch(&c,275,375,275,375);
+    touch(&c,772,356,772,356);
     assert(c.current.light.level==12);
-    touch(&c,460,375,305,375);
+    touch(&c,460,356,240,356);
     assert(c.current.light.level==0);
-    touch(&c,460,375,855,375);
+    touch(&c,460,356,855,356);
     assert(c.current.light.level==24);
     touch(&c,900,900,900,900);
     assert(!c.open);
@@ -366,12 +419,12 @@ int main(int argc, char **argv) {
     assert(!c.open);
     touch(&c,200,15,200,15);
     write_value("ignore",1);
-    touch(&c,292,164,292,164);
+    touch(&c,960,136,960,136);
     assert(c.notice && !c.current.flight);
     unlink("ignore");
-    assert(kl_shelf_controls_touch(&c,1072,200,200,200,200));
+    assert(kl_shelf_controls_touch(&c,1072,960,136,960,136));
     assert(c.job);
-    assert(kl_shelf_controls_touch(&c,1072,200,200,200,200));
+    assert(kl_shelf_controls_touch(&c,1072,960,136,960,136));
     nanosleep(&(struct timespec){.tv_nsec=30000000},NULL);
     kl_shelf_controls_suspend(&c);
     assert(!c.visible && !c.open && !c.job && !c.refresh);
@@ -399,7 +452,7 @@ int main(int argc, char **argv) {
     assert(c.current.flight==-1 && c.current.status.bluetooth==-1 && c.current.status.wifi==-1);
     touch(&c,30,15,30,15);
     render(&c,font,600,800);
-    touch(&c,536,160,536,160);
+    touch(&c,960,160,960,160);
     assert(size("writes")==writes);
     kl_shelf_controls_visible(&c,0);
     assert(!c.job && !c.visible && !c.open);
