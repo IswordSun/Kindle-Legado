@@ -5,6 +5,7 @@
 #include "display.h"
 #include "epub.h"
 #include "library.h"
+#include "shelf_controls.h"
 #include "dictionary.h"
 #include "reader_chrome.h"
 #include "reviews.h"
@@ -262,7 +263,8 @@ typedef struct {
     kl_core_text_input group_entry;
     kl_core_text_input shelf_entry;
     int shelf_search;
-    int shelf_visible, removing_from_group;
+    int shelf_visible, controls_visible, removing_from_group;
+    kl_shelf_controls controls;
     item *detail_book;
     int detail_manage, confirm_remove;
     art_repair art;
@@ -3097,7 +3099,7 @@ static library_tab tab_at(geometry g, int x) {
 }
 
 static geometry layout(const kl_core_eink *display) {
-    int w = display->xres, h = display->yres;
+    int w = display->xres, h = display->yres - kl_shelf_bar_height(w);
     int header = kl_core_ui_unit(w, 86), status = kl_core_ui_unit(w, 64), top = header + status;
     int row = (h - top - header) / ROWS_PER_PAGE;
     int desired = kl_core_ui_unit(w, 138), retry = kl_core_ui_unit(w, 224);
@@ -3241,7 +3243,7 @@ static shelf_grid arrange_shelf(geometry g, const library *ui) {
     int list_view = ui->shelf_cache->list_view;
     int w = g.width, columns = list_view ? 1 : ui->columns, inset = kl_core_ui_unit(w, 48), gap = kl_core_ui_unit(w, 24);
     int span = w - 2 * inset + gap;
-    int recent_y = g.header + kl_core_ui_unit(w, 28);
+    int recent_y = g.header + kl_core_ui_unit(w, 20);
     int recent_height = list_view ? kl_core_ui_unit(w, 296)
         : (g.height - 2 * g.header) * recent_percent[columns - KL_SHELF_MIN_COLUMNS] / 100;
     int recent_limit = (g.height - g.header) / 3;
@@ -5408,7 +5410,6 @@ static shelf_search_geometry arrange_shelf_search(geometry g) {
 }
 
 static int draw_search_edit(int update, const library *ui, kl_core_eink *display, painter *p, geometry g) {
-    memcpy(p->c, kl_core_eink_show_page(display), (size_t)p->s * p->h);
     search_geometry search = arrange_search(g, ui->source[0] != '\0');
     kl_core_ui_box field = ui->shelf_search ? arrange_shelf_search(g).query : search.query;
     const kl_core_text_input *entry = ui->shelf_search ? &ui->shelf_entry : &ui->entry;
@@ -6215,7 +6216,7 @@ static int draw_link_preview(painter *p, geometry g, const library *ui) {
 
 static kl_core_ui_box cancel_cloud_open_box(geometry g) {
     int width = kl_core_ui_unit(g.width, 236), height = kl_core_ui_unit(g.width, 62);
-    return (kl_core_ui_box){(g.width - width) / 2, g.height / 2 + height, width, height};
+    return (kl_core_ui_box){(g.width - width) / 2, (g.height + kl_shelf_bar_height(g.width)) / 2 + height, width, height};
 }
 
 #include "library_tools.h"
@@ -6226,45 +6227,57 @@ void kl_confirm_app_update(void) {
         unsetenv("KL_UPDATE_TRIAL");
 }
 
+/* All library pages share one content viewport. Only the controls and
+   full-screen scenes use physical coordinates. Sleep may still reuse
+   only an unobscured bookshelf, never settings or an input field. */
+static int present_library(library *ui, kl_core_eink *display, painter *screen_page, unsigned intent) {
+    return kl_shelf_controls_draw(&ui->controls, screen_page, time(NULL)) ||
+           kl_core_eink_present(display, intent, 0) ? -1 : 0;
+}
+
 static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry g, int scene) {
-    /* A shelf tab can also contain settings, credentials or a keyboard.
-       Only reuse an actually drawn shelf with no modal overlay. */
-    ui->shelf_visible = 0;
+    ui->shelf_visible = ui->controls_visible = 0;
     if (ui->comments.active) return kl_comments_draw(&ui->comments, font, display, 0, 0);
-    painter p = {kl_core_eink_draw_page(display), g.width, g.height, (int)display->line_length, font};
+    painter full = {kl_core_eink_draw_page(display), g.width, (int)display->yres, (int)display->line_length, font};
+    if (!full.c) return -1;
     int search_edit = ui->search_edit;
     ui->search_edit = 0;
-    if ((search_edit == KL_KEYBOARD_STRIP || search_edit == KL_KEYBOARD_FIELD) &&
-        !scene && display->render_buffer && display->shown_buffer && p.c)
-        return draw_search_edit(search_edit, ui, display, &p, g);
     unsigned intent = KL_CORE_EINK_UI | (scene ? KL_CORE_EINK_SCENE_UI : 0);
     if (opening_book(ui->pending))
-        return kl_draw_loading(&p) ||
-               app_row(&p, cancel_cloud_open_box(g), "取消", NULL, 0) ||
+        return kl_draw_loading(&full) ||
+               app_row(&full, cancel_cloud_open_box(g), "取消", NULL, 0) ||
                kl_core_eink_present(display, intent, 0) ? -1 : 0;
     if (ui->pending == APPLY_SWITCH || (ui->pending == ADD && ui->open_after_add))
-        return kl_draw_loading(&p) || kl_core_eink_present(display, intent, 0) ? -1 : 0;
-    if (!p.c) return -1;
+        return kl_draw_loading(&full) || kl_core_eink_present(display, intent, 0) ? -1 : 0;
+    ui->controls_visible = 1;
+    painter p = full;
+    p.c += (size_t)kl_shelf_bar_height(g.width) * p.s;
+    p.h = g.height;
+    if ((search_edit == KL_KEYBOARD_STRIP || search_edit == KL_KEYBOARD_FIELD) &&
+        !scene && !ui->controls.open && display->render_buffer && display->shown_buffer) {
+        memcpy(full.c, kl_core_eink_show_page(display), (size_t)full.s * full.h);
+        return draw_search_edit(search_edit, ui, display, &p, g);
+    }
     fill(&p, (kl_core_ui_box){0, 0, g.width, g.height}, 255);
     if (ui->tools.page) return draw_tools(&p, g, ui) ||
-        kl_core_eink_present(display, intent | (editing_tool(ui->tools.page) ? KL_CORE_EINK_TEXT_ENTRY : 0), 0);
+        present_library(ui, display, &full, intent | (editing_tool(ui->tools.page) ? KL_CORE_EINK_TEXT_ENTRY : 0));
     if (ui->importing == IMPORT_LINK) return draw_link_entry(&p, g, ui) ||
-        kl_core_eink_present(display, intent | (ui->link.keyboard ? KL_CORE_EINK_TEXT_ENTRY : 0), 0);
+        present_library(ui, display, &full, intent | (ui->link.keyboard ? KL_CORE_EINK_TEXT_ENTRY : 0));
     if (ui->importing == IMPORT_ANDROID_BOOKS) return draw_android_books(&p, g, ui) ||
-        kl_core_eink_present(display, intent, 0);
-    if (ui->link.preview) return draw_link_preview(&p, g, ui) || kl_core_eink_present(display, intent, 0);
-    if (ui->batch.stage != BATCH_CLOSED) return draw_batch_switch(&p, g, ui) || kl_core_eink_present(display, intent, 0);
-    if (ui->downloads_open) return draw_downloads(&p, g, ui) || kl_core_eink_present(display, intent, 0);
-    if (ui->shelf_search) return draw_shelf_search(&p, g, ui) || kl_core_eink_present(display, intent | KL_CORE_EINK_TEXT_ENTRY, 0);
+        present_library(ui, display, &full, intent);
+    if (ui->link.preview) return draw_link_preview(&p, g, ui) || present_library(ui, display, &full, intent);
+    if (ui->batch.stage != BATCH_CLOSED) return draw_batch_switch(&p, g, ui) || present_library(ui, display, &full, intent);
+    if (ui->downloads_open) return draw_downloads(&p, g, ui) || present_library(ui, display, &full, intent);
+    if (ui->shelf_search) return draw_shelf_search(&p, g, ui) || present_library(ui, display, &full, intent | KL_CORE_EINK_TEXT_ENTRY);
     if (ui->detail_book) return (ui->cover_picker ? draw_cover_picker(&p, g, ui) : draw_shelf_details(ui, &p, g)) ||
-                                (ui->catalog.visible && draw_catalog_refresh(&p, g, ui)) || kl_core_eink_present(display, intent, 0);
+                                (ui->catalog.visible && draw_catalog_refresh(&p, g, ui)) || present_library(ui, display, &full, intent);
     if (draw_library_tabs(&p, g, ui->view, ui->settings_page != APP_CLOSED)) return -1;
     if (ui->settings_page != APP_CLOSED) {
         if (ui->dav_refresh) intent |= KL_CORE_EINK_CLEAR_UI;
         else if (ui->dav_field >= 0) intent |= KL_CORE_EINK_TEXT_ENTRY;
         if (draw_app_settings(&p, g, ui) ||
             (ui->sync_message[0] && draw_sync_panel(&p, g, ui)) ||
-            kl_core_eink_present(display, intent, 0)) return -1;
+            present_library(ui, display, &full, intent)) return -1;
         ui->dav_refresh = 0;
         printf("app_settings=%d\n", ui->settings_page);
         return 0;
@@ -6399,12 +6412,12 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
     }
     if (ui->view == SOURCES && ui->importing == IMPORT_WIFI && draw_import_panel(&p, g, ui)) return -1;
     if (ui->group_panel == GROUP_EDITOR || (ui->view == SEARCH && ui->keyboard)) intent |= KL_CORE_EINK_TEXT_ENTRY;
-    if (kl_core_eink_present(display, intent, 0)) return -1;
+    if (present_library(ui, display, &full, intent)) return -1;
     if (ui->refresh_shelf_footer) {
         ui->refresh_shelf_footer = 0;
         if (ui->view == SHELF && display->driver == KL_CORE_DRIVER_MTK) {
             // The old switch-page label can linger after the fast waveform.
-            kl_core_rect footer = {.top = g.back.y, .left = g.back.x, .width = g.back.w, .height = g.back.h};
+            kl_core_rect footer = {.top = kl_shelf_bar_height(g.width) + g.back.y, .left = g.back.x, .width = g.back.w, .height = g.back.h};
             if (kl_core_eink_refresh_now(display, &footer, KL_CORE_WF_GC16)) return -1;
         }
     }
@@ -7673,6 +7686,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
     library ui = {.program = program, .state = state, .inbox = inbox, .progress = progress,
                   .auto_sync = sync, .shelf_cache = cache, .downloads = downloads, .selection = selection, .dav_field = -1,
                   .native_sleep = power->system.opened};
+    kl_shelf_controls_init(&ui.controls);
     ui.columns = kl_shelf_columns_load(ui.state);
     ui.group_count = cache->group_count;
     memcpy(ui.groups, cache->groups, ui.group_count * sizeof(ui.groups[0]));
@@ -7711,7 +7725,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
     int shown_shelf_overlay = 0;
     unsigned pending_strip = 0;
     while (!*stop && ui.tools.page != RESTORED) {
-        if (g.width != display->xres || g.height != display->yres) g = layout(display);
+        if (g.width != display->xres || g.height + kl_shelf_bar_height(g.width) != display->yres) g = layout(display);
         if (ui.importing == IMPORT_ANDROID_BOOKS &&
             (ui.pending == IDLE || ui.pending == ANDROID_BOOKS_LIST)) {
             size_t capacity = arrange_android_books(g).capacity;
@@ -7744,6 +7758,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
             int changed_scene = display->driver == KL_CORE_DRIVER_MTK &&
                                 (scene || ui.view != shown_view || ui.settings_page != shown_settings || overlay != shown_shelf_overlay);
             if (draw(&ui, font, display, g, changed_scene)) { result = -1; break; }
+            kl_shelf_controls_visible(&ui.controls, ui.controls_visible);
             if (confirm_upgrade && ui.shelf_loaded) {
                 kl_confirm_app_update();
                 confirm_upgrade = 0;
@@ -7758,7 +7773,8 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
                    ui.uploader.pid || ui.catalog.worker.pid || ui.batch.stage == BATCH_RUNNING ||
                    (ui.downloads && ui.downloads->active) || sync->worker.pid ||
                    ui.comments.list.worker.pid || ui.comments.thread.worker.pid;
-        int timeout = power->sleeping ? (ui.closing_upload && ui.uploader.pid ? 1000 : 5000) : work ? 80 : 1000;
+        int timeout = power->sleeping ? (ui.closing_upload && ui.uploader.pid ? 1000 : 5000) :
+                      (!touched && ui.controls.dirty) ? 1 : (work || (ui.controls.job && !touched)) ? 80 : 1000;
         int worker_fd = !touched && ui.worker.pid ? ui.worker.output : -1;
         int received = kl_power_wait(power, input, &event, pending_strip ? 0 : timeout, 0, worker_fd);
         if (*stop || kl_cover_closed(cover)) break;
@@ -7768,6 +7784,8 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         if (pending_strip && !received) continue;
         if (power_event == 3) break;
         if (power_event == 1) {
+            if (ui.controls.open) ui.shelf_visible = 0;
+            kl_shelf_controls_suspend(&ui.controls);
             touched = cover_visible = 0;
             if (opening_book(ui.pending)) {
                 cancel(&ui);
@@ -7818,7 +7836,23 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
             touched = 0;
         }
         redraw = 0;
+        if (!touched) kl_shelf_controls_poll(&ui.controls);
         if (received <= 0) {
+            /* Only the existing awake loop drives the clock. Reuse the shown
+               page, avoid decoding covers and send just changed pixels. */
+            if (!touched && ui.controls.visible) {
+                time_t now = time(NULL);
+                kl_shelf_controls_tick(&ui.controls, now);
+                if (ui.controls.dirty || now/60 != ui.controls.minute) {
+                    painter bar = {kl_core_eink_draw_page(display), g.width, (int)display->yres, (int)display->line_length, font};
+                    uint8_t *shown = kl_core_eink_show_page(display);
+                    if (!bar.c || !shown) { result = -1; break; }
+                    if (bar.c != shown) memcpy(bar.c, shown, (size_t)bar.s * bar.h);
+                    display->rgb_drawn = display->rgb_shown;
+                    if (kl_shelf_controls_draw(&ui.controls, &bar, now) ||
+                        kl_core_eink_present(display, KL_CORE_EINK_UI, 0)) { result = -1; break; }
+                }
+            }
             if (!touched) redraw = receipt(&ui);
             if (!touched && poll_cover_choice(&ui)) redraw = 1;
             if (!touched && poll_catalog_refresh(&ui)) redraw = 1;
@@ -7840,7 +7874,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
             }
             if (!touched && kl_comments_poll(&ui.comments)) redraw = 1;
             if (poll_upload(&ui)) redraw = 1;
-            int idle = !ui.tools.page && !ui.moving && !redraw && !touched && ui.pending == IDLE && ui.importing == IMPORT_HIDDEN && ui.group_panel == GROUP_CLOSED &&
+            int idle = !ui.controls.open && !ui.tools.page && !ui.moving && !redraw && !touched && ui.pending == IDLE && ui.importing == IMPORT_HIDDEN && ui.group_panel == GROUP_CLOSED &&
                        ui.shelf_panel == SHELF_PANEL_CLOSED &&
                        ui.dav_field < 0 && !ui.sync_message[0] && !ui.shelf_search && !ui.detail_book &&
                        !ui.catalog.visible && !ui.downloads_open && !ui.link.preview && ui.batch.stage == BATCH_CLOSED;
@@ -7878,6 +7912,11 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
                 redraw = 1;
             }
         } else if (event.type == KL_CORE_EV_KEY && event.value == 1) {
+            if (ui.controls.open) {
+                if (event.code == KEY_BACK) { kl_shelf_controls_back(&ui.controls); redraw = 1; }
+                touched = 0;
+                continue;
+            }
             if (event.code == KEY_BACK) {
                 if (opening_book(ui.pending)) {
                     cancel(&ui);
@@ -7939,8 +7978,12 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
             touched = 0;
         } else if (event.type == KL_CORE_EV_TOUCH_UP && touched) {
             touched = 0;
-            if (abs((int)event.x - x) < 30 && abs((int)event.y - y) < 30) {
-                if (!tap(&ui, display, font, g, x, y)) break;
+            int was_open = ui.controls.open, was_picker = !!ui.controls.picker;
+            if (kl_shelf_controls_touch(&ui.controls, g.width, x, y, event.x, event.y)) {
+                redraw = was_open != ui.controls.open || was_picker != !!ui.controls.picker;
+            } else if (abs((int)event.x - x) < 30 && abs((int)event.y - y) < 30) {
+                int content_y = y - (ui.controls_visible ? kl_shelf_bar_height(g.width) : 0);
+                if (content_y >= 0 && !tap(&ui, display, font, g, x, content_y)) break;
                 redraw = 1;
             }
         }
@@ -7950,6 +7993,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         }
         if (!touched && kl_comments_poll(&ui.comments)) redraw = 1;
     }
+    kl_shelf_controls_suspend(&ui.controls);
     end_upload(&ui);
     for (unsigned attempt = 0; ui.uploader.pid && attempt < 25; attempt++) {
         if (kl_worker_poll(&ui.uploader)) break;

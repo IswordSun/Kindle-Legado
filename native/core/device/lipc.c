@@ -18,6 +18,13 @@
 #ifndef KL_CORE_LIGHT_TIMEOUT_MS
 #define KL_CORE_LIGHT_TIMEOUT_MS 800
 #endif
+/* Only the short-lived shelf worker opts into cancellation. */
+static _Thread_local int (*should_stop)(void *);
+static _Thread_local void *stop_context;
+void kl_core_lipc_cancel_on_thread(int (*cancel)(void *), void *context) {
+    should_stop = cancel;
+    stop_context = context;
+}
 static long long milliseconds(void) {
     struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return -1;return (long long)t.tv_sec*1000+t.tv_nsec/1000000;
 }
@@ -34,7 +41,7 @@ static const char *endpoint(kl_core_lipc_service service) {
 }
 static int command(const char *program,kl_core_lipc_service service,const char *property,const char *type,const char *value,char *text,size_t capacity) {
     const char *destination=endpoint(service);
-    if(!destination||!program||!property||!*property)return -1;
+    if((should_stop && should_stop(stop_context))||!destination||!program||!property||!*property)return -1;
     long long started=milliseconds();if(started<0)return -1;
     int output[2];if(pipe(output))return -1;
     if(fcntl(output[0],F_SETFL,O_NONBLOCK)<0){close(output[0]);close(output[1]);return -1;}
@@ -52,6 +59,7 @@ static int command(const char *program,kl_core_lipc_service service,const char *
         pid_t done=waitpid(pid,&status,WNOHANG);
         if(done==pid){reaped=1;ok=WIFEXITED(status)&&WEXITSTATUS(status)==0;break;}
         if(done<0&&errno!=EINTR){reaped=1;break;}
+        if(should_stop && should_stop(stop_context))break;
         long long at=milliseconds();if(at<started||at>=deadline)break;
         struct timespec delay={0,5000000};nanosleep(&delay,NULL);
     }

@@ -23,7 +23,11 @@ static kl_core_ui_box cell(kl_core_ui_box row, int start, int span, int total) {
 
 int kl_core_text_keyboard_geometry_with_options(const kl_core_text_input *input, int w, int h,
                                                 unsigned options, kl_core_text_keyboard_layout *g) {
-    if (!input || !g || !kl_core_ui_viewport_supported(w,h) ||
+    /* The library passes a content viewport below its status bar.
+       Validate the panel size but keep all keys relative to the content. */
+    int supported = kl_core_ui_viewport_supported(w,h) ||
+        (h < 800 && kl_core_ui_viewport_supported(w,h + kl_core_ui_unit(w,64)));
+    if (!input || !g || !supported ||
         input->mode < KL_CORE_TEXT_PINYIN || input->mode > KL_CORE_TEXT_SYMBOL) return -1;
     memset(g, 0, sizeof(*g));
     int s = w < h ? w : h;
@@ -122,7 +126,10 @@ kl_core_text_keyboard_action kl_core_text_keyboard_hit_with_options(const kl_cor
     if (inside(g.period,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_KEY,chinese(input,options)?0x3002:'.'};
     if (inside(g.backspace,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_BACKSPACE,0};
     if (inside(g.space,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_SPACE,0};
-    if (inside(g.submit,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_SUBMIT,0};
+    if (inside(g.submit,x,y)) {
+        if (options & KL_CORE_TEXT_KEYBOARD_SUBMIT_DISABLED) return none;
+        return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_SUBMIT,0};
+    }
     if (g.shortcuts) {
         for (size_t i=0; g.shortcuts[i]; ++i)
             if (inside(g.quick[i],x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_KEY,g.shortcuts[i]};
@@ -282,7 +289,8 @@ static int render_keyboard(const kl_core_text_input *input,kl_core_font *font,ui
     backspace(&p,g.backspace,s);
     int cn = chinese(input,options);
     return button(&p,g.space,s,"空格",255) ||
-           button(&p,g.submit,s,submit_label && *submit_label ? submit_label:"完成",24) ||
+           button(&p,g.submit,s,submit_label && *submit_label ? submit_label:"完成",
+                  options & KL_CORE_TEXT_KEYBOARD_SUBMIT_DISABLED ? 189 : 24) ||
            kl_core_font_size(font,kl_core_ui_text_size(s,44)) ||
            button(&p,g.comma,s,cn?"，":",",255) ||
            button(&p,g.period,s,cn?"。":".",255) ? -1:0;

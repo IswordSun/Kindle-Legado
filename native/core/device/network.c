@@ -245,13 +245,16 @@ int kl_core_wifi_transition(kl_core_wifi_transition_result *result,int target,kl
     else if(wait_quiescent(&t))goto done;
     initial=snapshot(&t,&initial_radio);if(initial<0)goto done;
     if(initial==target&&initial_radio==target){int ready=gates(&t,target);if(ready<0)goto done;if(ready){if(!wait_gates(&t,target)){pending_target=-1;result->status=0;strcpy(result->reason,"ready");}goto done;}}
-    printf("wifi transition phase=apply target=%d\n",target);result->known=0;pending_target=target;
+    printf("wifi transition phase=apply target=%d\n",target);result->known=0;
     /* Retain the firmware/KOReader order. Each write happens once; native
        services own their asynchronous driver/supplicant operations. */
     if(target&&transition_set(&t,"com.lab126.cmd","wirelessEnable",1))goto done;
     if(!target){long long at=wifi_now();if(at<started){strcpy(result->reason,"clock");goto done;}off_not_before=at+KL_CORE_WIFI_OFF_MIN_MS;}
     if(transition_set(&t,"com.lab126.wifid","enable",target))goto done;
     if(!target&&transition_set(&t,"com.lab126.cmd","wirelessEnable",0))goto done;
+    /* A suspend between writes leaves no complete request to wait for.
+       Retry after quiescence in that case, retaining the OFF cooldown. */
+    pending_target=target;
     if(!wait_gates(&t,target)){pending_target=-1;result->status=0;strcpy(result->reason,"ready");}
 done:
     {long long ended=wifi_now();if(started>=0&&ended>=started){uint64_t elapsed=(uint64_t)(ended-started);result->elapsed_ms=elapsed>UINT32_MAX?UINT32_MAX:(unsigned)elapsed;}}
