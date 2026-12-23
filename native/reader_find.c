@@ -142,41 +142,12 @@ void kl_find_clear_scan(kl_find *f) {
 }
 
 static int start_batch(kl_find_scan *scan, const kl_book *book, const char *program, const char *state) {
-    // Keep the request well below the worker's 1 MiB limit, even with escaped URLs.
-    enum { CAP = 128 * 1024 };
-    char *request = malloc(CAP);
-    if (!request) return -1;
-    const char *keys[] = {"source", "book_url", "toc_url"};
-    const char *values[] = {book->source, book->book_url, book->toc_url};
-    size_t n = (size_t)snprintf(request, CAP, "{\"op\":\"scan_cached\"");
-    for (int i = 0; i < 3; i++) {
-        int prefix = snprintf(request + n, CAP - n, ",\"%s\":", keys[i]);
-        if (prefix < 0 || (size_t)prefix >= CAP - n) goto fail;
-        n += (size_t)prefix;
-        if (kl_core_json_quote(values[i], request + n, CAP - n)) goto fail;
-        n += strlen(request + n);
-    }
-    static const char urls[] = ",\"urls\":[";
-    if (sizeof(urls) > CAP - n) goto fail;
-    memcpy(request + n, urls, sizeof(urls) - 1);
-    n += sizeof(urls) - 1;
-    scan->batch_start = scan->batch_end = scan->scanned;
+    int count = kl_book_request_batch(book, KL_BATCH_SEARCH, scan->scanned, &scan->worker, program, state);
+    if (count < 1) return -1;
+    scan->batch_start = scan->scanned;
+    scan->batch_end = scan->scanned + (size_t)count;
     scan->confirmed = 0;
-    while (scan->batch_end < book->linear_count && scan->batch_end - scan->batch_start < 512) {
-        size_t at = n + (scan->batch_end != scan->batch_start);
-        if (at + 6 >= CAP || kl_core_json_quote(book->chapters[scan->batch_end].url, request + at, CAP - at - 2)) break;
-        if (at > n) request[n] = ',';
-        n = at + strlen(request + at);
-        scan->batch_end++;
-    }
-    if (scan->batch_end == scan->batch_start) goto fail;
-    memcpy(request + n, "]}", 2);
-    int rc = kl_worker_start_background(&scan->worker, program, state, request, n + 2);
-    free(request);
-    return rc;
-fail:
-    free(request);
-    return -1;
+    return 0;
 }
 
 typedef struct {

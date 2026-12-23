@@ -17,6 +17,9 @@ typedef struct {
     char note[KL_CORE_TEXT_INPUT_MAX_BYTES + 1];
     char android_key[24], android_note[KL_CORE_TEXT_INPUT_MAX_BYTES + 1];
     char sync_nonce[33];
+    /* Derived for the open chapter only. Never rewrite the synced quote. */
+    uint64_t resolved_document;
+    size_t resolved_start, resolved_end;
 } kl_annotation;
 
 typedef enum {

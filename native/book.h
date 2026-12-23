@@ -20,7 +20,7 @@ typedef struct {
     size_t reading_bytes;
     size_t linear_before;
     unsigned orientation;
-    int fixed_page, is_vip, offline_ready;
+    int fixed_page, is_vip, offline_ready, new_chapter;
 } kl_chapter;
 
 typedef struct {
@@ -49,6 +49,7 @@ typedef struct {
     char toc_url[KL_URL_CAP];
     kl_chapter *chapters;
     size_t count;
+    size_t new_count;
     size_t linear_count;
     size_t capacity;
     kl_toc_entry *navigation;
@@ -61,6 +62,12 @@ typedef struct {
     int fixed_epub, fixed_rtl;
 } kl_book;
 
+/* Only valid while the reader remains at the verified destination. */
+typedef struct {
+    char document[17], at_document[17];
+    size_t anchor, at_anchor;
+} kl_relocation;
+
 typedef struct {
     char chapter[KL_URL_CAP];
     char finished_chapter[KL_URL_CAP];
@@ -68,6 +75,7 @@ typedef struct {
     char context[KL_POSITION_CONTEXT + 1];
     size_t anchor;
     unsigned px;
+    kl_relocation relocated;
 } kl_position;
 
 typedef struct {
@@ -87,9 +95,26 @@ enum {
 int kl_book_script_fields(const kl_book *book, size_t index, char fields[KL_BOOK_FIELDS_CAP]);
 int kl_book_request_toc(const kl_book *book, int refresh, int background, kl_worker *worker,
                         const char *program, const char *state);
+int kl_book_request_updates(const kl_book *book, kl_worker *worker, const char *program, const char *state);
+enum { KL_OFFLINE_BATCH = 100, KL_DIRECTORY_BATCH = 2048 };
+typedef enum { KL_BATCH_SEARCH, KL_BATCH_VERIFY, KL_BATCH_UPDATES } kl_batch_mode;
+/* Returns the number of URLs sent, possibly fewer than the limit for long
+   URLs. Search receives chapter frames, the download queue only ready flags. */
+int kl_book_request_batch(const kl_book *book, kl_batch_mode mode, size_t first, kl_worker *worker,
+                          const char *program, const char *state);
+int kl_book_take_checked(kl_book *book, const kl_worker *worker, size_t first, size_t count, int updates);
+/* The list worker may stop early. Its return count advances the directory
+   cursor only over the verified prefix, never over the full request. */
+int kl_book_request_cached_page(const kl_book *book, size_t first, size_t hits, kl_worker *worker,
+                                const char *program, const char *state);
+int kl_book_take_cached_page(kl_book *book, const kl_worker *worker, size_t first, size_t requested);
 int kl_book_request_window(const kl_book *book, const char *anchor, size_t count, kl_worker *worker,
                            const char *program, const char *state);
-typedef enum { KL_CONTENT_READ, KL_CONTENT_CACHE, KL_CONTENT_REFRESH, KL_CONTENT_CACHED_READ } kl_content_mode;
+typedef enum {
+    KL_CONTENT_READ, KL_CONTENT_CACHE, KL_CONTENT_REFRESH,
+    KL_CONTENT_CACHED_READ, /* passive layout probe */
+    KL_CONTENT_OFFLINE_OPEN /* explicit, cache-only user open */
+} kl_content_mode;
 /* A cache-only chapter request returns an acknowledgement. */
 int kl_book_request(const kl_book *book, size_t index, kl_content_mode mode, kl_worker *worker,
                     const char *program, const char *state, int accept_body_base64);
@@ -122,7 +147,7 @@ int kl_book_read_position(const char *path, const char *source, const char *toc_
 /* A valid bookmark with an absent chapter returns SIZE_MAX. */
 size_t kl_book_position(const kl_book *book, const char *path, kl_position *position);
 int kl_book_save(const kl_book *book, size_t index, const kl_core_reader *reader, const char *path,
-                 const char *finished_chapter);
+                 const char *finished_chapter, kl_relocation *relocated);
 int kl_shelf_columns_load(const char *state);
 int kl_shelf_columns_save(const char *state, int columns);
 int kl_storage_replace_text(const char *path, const char *text);
@@ -131,8 +156,8 @@ enum { KL_SHELF_MIN_COLUMNS = 3, KL_SHELF_MAX_COLUMNS = 5 };
 int kl_review_marks_hidden(const char *path);
 int kl_review_marks_save(const char *path, int hidden);
 int kl_plain_save(const kl_core_reader *reader, const char *path);
-int kl_book_restore(const kl_position *position, kl_core_reader *reader);
-int kl_book_relocate(const kl_core_reader *previous, kl_core_reader *reader);
+int kl_book_restore(const kl_position *position, kl_core_reader *reader, kl_relocation *relocated);
+int kl_book_relocate(const kl_core_reader *previous, kl_core_reader *reader, kl_relocation *relocated);
 int kl_book_download_load(const kl_book *book, const char *position, size_t *next);
 int kl_book_download_save(const kl_book *book, const char *position, size_t next);
 int kl_book_download_progress(const char *source, const char *toc, const char *position,

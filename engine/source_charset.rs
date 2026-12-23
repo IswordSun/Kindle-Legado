@@ -1,6 +1,6 @@
 //! Source request charsets describe URL/form bytes. A response has its own
 //! encoding, which may change between search, detail, catalog and content.
-use encoding_rs::{Encoding, GB18030};
+use encoding_rs::{Encoding, GB18030, UTF_8};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -62,19 +62,26 @@ pub(crate) fn decode_body(
     if let Some((enc, skip)) = Encoding::for_bom(bytes) {
         return enc.decode_without_bom_handling(&bytes[skip..]).0.into_owned();
     }
-    if let Some(enc) = content_type.and_then(content_charset).or_else(|| document_charset(bytes)) {
-        return enc.decode_without_bom_handling(bytes).0.into_owned();
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
-    }
-    // Retain support for unlabeled legacy sites without forcing a GBK query's
-    // encoding on valid UTF-8. Do not accept a guess requiring substitutions.
-    let hint = request_charset.and_then(label);
-    for enc in [hint, Some(GB18030)].into_iter().flatten() {
+    // A known label can still be wrong. Only trust it when the entire response
+    // decodes cleanly. Keep the common HTTP case free of HTML parsing.
+    let header = content_type.and_then(content_charset);
+    if let Some(enc) = header {
         if let Some(text) = enc.decode_without_bom_handling_and_without_replacement(bytes) {
             return text.into_owned();
         }
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    let document = document_charset(bytes);
+    let hint = request_charset.and_then(label);
+    let candidates = [header, document, Some(UTF_8), hint, Some(GB18030)];
+    for (i, &candidate) in candidates.iter().enumerate().skip(1) {
+        let Some(enc) = candidate else { continue };
+        if candidates[..i].contains(&candidate) {
+            continue;
+        }
+        if let Some(text) = enc.decode_without_bom_handling_and_without_replacement(bytes) {
+            return text.into_owned();
+        }
+    }
+    // Preserve the original best-effort rendering of genuinely damaged pages.
+    header.or(document).unwrap_or(UTF_8).decode_without_bom_handling(bytes).0.into_owned()
 }

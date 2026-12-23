@@ -4,10 +4,12 @@
 use crate::kindle_footnotes::Span;
 use crate::model::book_source::BookSource;
 use crate::service::book_service::BookService;
-use crate::storage::cache::file_cache::{MAX_CHAPTER_TITLE_IMAGE_BYTES, MAX_TITLE_IMAGE_URL};
+use crate::storage::cache::file_cache::{ChapterMetadata, MAX_CHAPTER_TITLE_IMAGE_BYTES, MAX_TITLE_IMAGE_URL};
 use crate::util::hash::md5_hex;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use scraper::node::Element;
 use serde::{Deserialize, Serialize};
+use std::ffi::c_int;
 use tokio::time::{Duration, Instant};
 use url::Url;
 
@@ -28,9 +30,53 @@ pub(crate) struct Illustration {
     #[serde(flatten)]
     pub span: Span,
     key: String,
-    pub base64: Option<String>,
+    // Only one placement per address owns the bytes. Older chapters may
+    // store a copy at every position or run out of space halfway through.
+    #[serde(flatten, deserialize_with = "Payload::read")]
+    payload: Payload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     join: Option<String>,
+}
+
+unsafe extern "C" {
+    fn kl_check_illustration(bytes: *const u8, len: c_int) -> c_int;
+}
+
+// Keep the original base64 field for older caches. The fingerprint only
+// avoids decoding pixels on every shelf scan. The reader still checks the
+// dimensions, total pixel budget and decoder result independently.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct Payload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked: Option<String>,
+}
+
+impl Payload {
+    pub(crate) fn read<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let stored = Self::deserialize(input)?;
+        Ok(Self::validate(stored.base64, stored.checked))
+    }
+
+    fn validate(data: Option<String>, checked: Option<String>) -> Self {
+        let Some(encoded) = data.filter(|s| !s.is_empty() &&
+            s.len() <= MAX_CHAPTER_TITLE_IMAGE_BYTES.div_ceil(3) * 4) else {
+            return Self::default();
+        };
+        let digest = md5_hex(&encoded);
+        if let Some(previous) = checked {
+            if previous != digest { return Self::default(); }
+        } else {
+            let Ok(bytes) = BASE64.decode(&encoded) else { return Self::default(); };
+            // The borrowed buffer is bounded to 256 KiB and never retained.
+            if bytes.len() > MAX_CHAPTER_TITLE_IMAGE_BYTES ||
+                unsafe { kl_check_illustration(bytes.as_ptr(), bytes.len() as c_int) } == 0 {
+                return Self::default();
+            }
+        }
+        Self { base64: Some(encoded), checked: Some(digest) }
+    }
 }
 
 pub(crate) type ChapterPage = (String, Option<String>, Vec<Pending>);
@@ -106,11 +152,39 @@ pub(crate) fn has_prose(text: &str, images: &[Pending]) -> bool {
     !text[offset..].trim().is_empty()
 }
 
+fn artwork<'a>(images: &'a [Illustration], key: &str) -> Option<&'a Payload> {
+    images.iter().take(MAX_PICTURES).filter(|image| image.key == key)
+        .map(|image| &image.payload).find(|payload| payload.base64.is_some())
+}
+
+pub(crate) fn has_gaps(images: &[Illustration]) -> bool {
+    images.iter().take(MAX_PICTURES).any(|im| artwork(images, &im.key).is_none())
+}
+
+// References use the reply index, not the slot in the cache. A missing
+// illustration can therefore never shift a reference onto the wrong picture.
+pub(crate) fn chapter_images(images: &[Illustration]) -> Vec<serde_json::Value> {
+    let mut keys = Vec::new();
+    let mut reply = Vec::new();
+    for image in images.iter().take(MAX_PICTURES) {
+        let Some(payload) = artwork(images, &image.key) else { continue; };
+        let mut item = serde_json::json!({"start":image.span.start, "end":image.span.end});
+        if let Some(index) = keys.iter().position(|&key| key == &image.key) {
+            item["reuse"] = index.into();
+        } else {
+            item["base64"] = serde_json::json!(payload.base64);
+        }
+        keys.push(&image.key);
+        reply.push(item);
+    }
+    reply
+}
+
 // Count placements, not unique requests. A literal label written by an author
 // has no matching metadata and must never turn into a download request.
 pub(crate) fn missing(body: &str, images: &[Illustration]) -> usize {
     images.iter().take(MAX_PICTURES).filter(|im| {
-        im.base64.is_none() && body.get(im.span.start..im.span.end) == Some(LABEL)
+        artwork(images, &im.key).is_none() && body.get(im.span.start..im.span.end) == Some(LABEL)
     }).count()
 }
 
@@ -133,7 +207,7 @@ pub(crate) fn repair_requests(
         let p = requests.next()?;
         if p.span.start != image.span.start || p.span.end != image.span.end ||
             p.join != image.join || md5_hex(&p.address) != image.key { return None; }
-        if image.base64.is_none() { gaps.push(p); }
+        if artwork(images, &image.key).is_none() { gaps.push(p); }
     }
     requests.next().is_none().then_some(gaps)
 }
@@ -175,7 +249,20 @@ impl Pending {
 impl BookService {
     pub(crate) async fn fetch_illustrations(
         &self, user: &str, source: &BookSource, body: &str, pending: Vec<Pending>,
-    ) -> Vec<Illustration> {
+        chapter: &mut ChapterMetadata, cached: Option<&ChapterMetadata>,
+    ) {
+        // Resolve a title request only after checking the chapter and all
+        // placements. A body-only retry never needs to run the title rule.
+        if let Some(title) = &mut chapter.title_image {
+            if let Some((address, page)) = title.request.take() {
+                title.payload = match cached.and_then(|old| artwork(&old.images, &title.key)) {
+                    Some(saved) => saved.clone(),
+                    None => Payload::validate(
+                        self.fetch_chapter_title_image(user, source, &address, &page).await, None),
+                };
+            }
+        }
+        let title = chapter.title_image.as_ref().or_else(|| cached?.title_image.as_ref());
         let mut images: Vec<Illustration> = Vec::new();
         let mut remaining = MAX_ENCODED;
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -183,28 +270,44 @@ impl BookService {
             // A cleanup rule must not turn a span of actual prose into a picture.
             if body.get(span.start..span.end) != Some(LABEL) { continue; }
             let key = md5_hex(&address);
-            let data = if let Some(seen) = images.iter().find(|image| image.key == key) {
-                seen.base64.clone()
+            let payload = if images.iter().any(|image| image.key == key) {
+                Payload::default()
+            } else if let Some(shared) = title.filter(|art| art.key == key) {
+                if shared.payload.base64.as_ref().is_some_and(|s| s.len() <= remaining) {
+                    shared.payload.clone()
+                } else { Payload::default() }
             } else if remaining > 0 && (address.starts_with("data:") || Instant::now() < deadline) {
-                self.fetch_chapter_title_image(user, source, &address, &page).await
-            } else { None };
-            let base64 = data.filter(|s| s.len() <= remaining);
-            if let Some(data) = &base64 { remaining -= data.len(); }
-            images.push(Illustration { span, key, base64, join });
+                let data = self.fetch_chapter_title_image(user, source, &address, &page).await;
+                Payload::validate(data.filter(|s| s.len() <= remaining), None)
+            } else { Payload::default() };
+            if let Some(data) = &payload.base64 { remaining -= data.len(); }
+            images.push(Illustration { span, key, payload, join });
         }
-        images
+        chapter.images = images;
     }
 }
 
 pub(crate) fn restore_illustrations(images: &mut [Illustration], saved: &[Illustration]) {
-    let mut remaining = MAX_ENCODED.saturating_sub(
-        images.iter().filter_map(|im| im.base64.as_ref()).map(String::len).sum());
-    for image in images.iter_mut().filter(|im| im.base64.is_none()) {
-        if let Some(data) = saved.iter().filter(|old| old.key == image.key)
-            .find_map(|old| old.base64.as_ref()).filter(|s| s.len() <= remaining)
-        {
-            remaining -= data.len();
-            image.base64 = Some(data.clone());
+    // Reclaim duplicate copies in pre-existing cache records before adding
+    // repaired artwork. Prefer newly downloaded data over stale copies.
+    let mut remaining = MAX_ENCODED;
+    for i in 0..images.len().min(MAX_PICTURES) {
+        let (prior, tail) = images.split_at_mut(i);
+        let image = &mut tail[0];
+        if artwork(prior, &image.key).is_some() {
+            image.payload = Payload::default();
+        } else if let Some(bytes) = &image.payload.base64 {
+            remaining = remaining.saturating_sub(bytes.len());
+        }
+    }
+    for i in 0..images.len().min(MAX_PICTURES) {
+        let key = &images[i].key;
+        if artwork(images, key).is_some() { continue; }
+        if let Some(payload) = artwork(saved, key) {
+            let length = payload.base64.as_ref().map_or(0, String::len);
+            if length > remaining { continue; }
+            remaining -= length;
+            images[i].payload = payload.clone();
         }
     }
 }

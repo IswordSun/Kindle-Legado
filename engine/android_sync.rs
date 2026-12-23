@@ -472,6 +472,7 @@ pub(super) async fn transfer(
     let saved = Bookmark {
         version: 1, source: book.binding.source.clone(), toc: book.binding.toc_url.clone(),
         chapter, document: fingerprint, offset, context: Value::String(context.into()),
+        relocated: Value::Null,
         px: local.as_ref().map_or(42, |saved| saved.px),
         finished_chapter: local.and_then(|saved| saved.finished_chapter),
     };

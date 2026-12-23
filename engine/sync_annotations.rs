@@ -121,10 +121,12 @@ fn read(path: &Path) -> Result<MarkFile> {
 // Use original UTF-8 offsets, like the reader, independent of screen and font.
 // A bookmark is not a highlight. Do not quote stale text from a different edition.
 pub(super) fn nearby_quote(path: &Path, book: &BookBinding, chapter: &str,
-                          document: &str, offset: usize) -> Option<String> {
+                          locations: &[(&str, usize)]) -> Option<String> {
     let file = read(&path.with_extension("json.annotations.json")).ok()?;
     file.items.iter().filter_map(|item| {
-        if item["chapter"] != chapter || item["document"] != document { return None; }
+        if item["chapter"] != chapter { return None; }
+        let document = item["document"].as_str()?;
+        let &(_, offset) = locations.iter().find(|(id, _)| *id == document)?;
         let start = item["start"].as_u64()? as usize;
         let end = item["end"].as_u64()? as usize;
         let distance = start.saturating_sub(offset).max(offset.saturating_sub(end));

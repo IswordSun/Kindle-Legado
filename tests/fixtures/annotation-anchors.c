@@ -1,4 +1,5 @@
 #include "annotations.h"
+#include "text_projection.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -11,6 +12,16 @@ static kl_core_reader chapter(const char *text, uint64_t fingerprint) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    const char *prose = "序。\n灯塔　亮了。\n船驶入港湾。";
+    kl_passage span = kl_text_find_passage(prose, "序。", "\n灯塔亮了。\n", "船驶入", 1);
+    assert(span.start == strlen("序。") && span.end == strlen("序。\n灯塔　亮了。\n"));
+    assert(kl_text_find_passage(prose, "", "　\n", "", 1).start == SIZE_MAX);
+    assert(kl_text_find_passage(prose, "", "　\n灯塔", "", 8).start == SIZE_MAX);
+    assert(kl_text_find_passage("aaaa", "", "aaa", "", 1).start == SIZE_MAX);
+    assert(kl_text_find_passage("灯塔亮了。\n灯塔 亮了。", "", "灯塔亮了。", "", 1).start == SIZE_MAX);
+    assert(kl_text_find_passage(prose, "", "灯塔灭了。", "", 1).start == SIZE_MAX);
+    span = kl_text_find_passage("航🙂　海\t灯", "", "🙂\n海", "", 1);
+    assert(span.start == strlen("航") && span.end == strlen("航🙂　海"));
     const char *original = "且說玄德正在徐州。\n再說玄德屯兵新野。";
     const char *quote = "玄德";
     size_t anchor = (size_t)(strstr(original, "玄德屯兵") - original);

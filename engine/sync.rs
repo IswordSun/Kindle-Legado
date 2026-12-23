@@ -123,7 +123,15 @@ struct Anchor {
 }
 
 impl Anchor {
-    fn from_bookmark(saved: Bookmark) -> Self {
+    fn from_bookmark<'a>(saved: Bookmark, known: impl IntoIterator<Item = &'a Anchor>) -> Self {
+        // A verified relocation updates the reader's physical byte offset, not
+        // the passage we acknowledged. Never infer this from similar excerpts.
+        // Both ends must match, including the current file after an offline edit.
+        if let Some(prior) = known.into_iter().find(|old| {
+            old.chapter == saved.chapter && saved.relocated_from(&old.document, old.offset)
+        }) {
+            return Self { finished_chapter: saved.finished_chapter, ..prior.clone() };
+        }
         Self {
             chapter: saved.chapter,
             document: saved.document,
@@ -383,11 +391,12 @@ pub(super) fn try_lease(state: &Path, name: &str) -> Result<Option<File>> {
     }
 }
 
-fn position(progress: &Path, book: &ShelfBook) -> Result<(PathBuf, Option<Anchor>, u8)> {
+fn position(progress: &Path, book: &ShelfBook, seen: Option<&Observed>) -> Result<(PathBuf, Option<Anchor>, u8)> {
     let path = bookmark_path(progress, &book.id, &book.binding.id()?)?;
     let saved = read_bookmark(&path, &book.binding);
     let px = saved.as_ref().map_or(42, |bookmark| bookmark.px);
-    let anchor = saved.map(Anchor::from_bookmark).filter(|anchor| anchor.valid(&book.binding));
+    let anchor = saved.map(|s| Anchor::from_bookmark(s, seen.and_then(|o| o.local.as_ref())))
+        .filter(|anchor| anchor.valid(&book.binding));
     Ok((path, anchor, px))
 }
 
@@ -401,6 +410,7 @@ fn save_anchor(path: &Path, binding: &BookBinding, anchor: &Anchor, px: u8) -> R
         offset: anchor.offset,
         px,
         context: Value::String(anchor.context.clone()),
+        relocated: Value::Null,
         finished_chapter: anchor.finished_chapter.clone(),
     })
 }
@@ -427,6 +437,10 @@ impl Anchor {
 }
 
 impl ResumePair {
+    fn current(&self, saved: Bookmark) -> Anchor {
+        Anchor::from_bookmark(saved, std::iter::once(&self.received).chain(self.previous.as_ref()))
+    }
+
     // Each end can move as the user continues reading. If power was lost
     // between saving the pair and the bookmark, trust the actual bookmark.
     fn on_previous(&self, here: &Anchor) -> bool {
@@ -493,7 +507,9 @@ pub(super) fn resume_details(state: &Path, progress: Option<&Path>, book: &Shelf
     let binding = &book.binding;
     let path = bookmark_path(progress?, &book.id, &binding.id().ok()?).ok()?;
     let pair = read_pair(&path, binding)?;
-    let current = Anchor::from_bookmark(read_bookmark(&path, binding)?);
+    let saved = read_bookmark(&path, binding)?;
+    let local = (saved.document.clone(), saved.offset);
+    let current = pair.current(saved);
     if !current.valid(binding) { return None; }
     let places = pair.places(&current);
     let labels = resume_labels(state, binding, places, catalog);
@@ -513,7 +529,9 @@ pub(super) fn resume_details(state: &Path, progress: Option<&Path>, book: &Shelf
         else if !pair.continued && pair.received.same_place(&current) { "上次同步" }
         else { "当前进度" };
     let mut text = describe(heading, &labels[0], &current);
-    if let Some(quote) = sync_annotations::nearby_quote(&path, binding, &current.chapter, &current.document, current.offset) {
+    // New marks use the local text, synced ones may still use the original.
+    let locations = [(local.0.as_str(), local.1), (current.document.as_str(), current.offset)];
+    if let Some(quote) = sync_annotations::nearby_quote(&path, binding, &current.chapter, &locations) {
         text.push_str(&format!("\n\n附近划线\n「{}」", resume_line(&quote, 360)));
     }
     let mut result = json!({"atPrevious": at_previous, "continued":pair.continued});
@@ -546,8 +564,12 @@ pub(super) async fn restore_position(core: &ReaderCore, state: &Path, progress: 
     let Some(_reader) = try_lease(state, "kindle-reading.lock")? else { return Ok(busy); };
     let changed = json!({"status":"changed"});
     if !read_shelf(state)?.iter().any(|r| r.id == id && &r.binding == target) { return Ok(changed); }
-    let (path, Some(current), px) = position(progress, row)? else { return Ok(changed); };
+    let path = bookmark_path(progress, id, binding)?;
     let Some(mut pair) = read_pair(&path, target) else { return Ok(changed); };
+    let Some(saved) = read_bookmark(&path, target) else { return Ok(changed); };
+    let px = saved.px;
+    let current = pair.current(saved);
+    if !current.valid(target) { return Ok(changed); }
     let log = journal(state)?;
     if pair.account != log.account || resume_token(&pair, &current)? != token ||
         log.books.get(binding).is_none_or(conflict) || log.attempted.contains_key(binding) {
@@ -705,7 +727,7 @@ fn apply(
         let id = book.binding.id()?;
         let Some(record) = remote.books.get(&id) else { continue; };
         if book.cloud_only && journal.pending.contains_key(&id) { continue; }
-        let (path, mut local, px) = position(progress, book)?;
+        let (path, mut local, px) = position(progress, book, journal.books.get(&id))?;
         let snapshot = before.get(&id).and_then(Option::as_ref);
         if reading || checkpoint || local.as_ref() != snapshot {
             // Acknowledge only the snapshot we sent. The reader may already have saved another page.
@@ -1186,7 +1208,9 @@ async fn sync_connected(
         let mut local = BTreeMap::new();
         for book in &shelf {
             book.binding.validate()?;
-            local.insert(book.binding.id()?, position(progress, book)?.1);
+            let id = book.binding.id()?;
+            let here = position(progress, book, journal.books.get(&id))?.1;
+            local.insert(id, here);
         }
         (shelf, local, sync_edits::Membership::load(state, sync_edits::BOOKS, Some(&journal.account))?)
     };
@@ -1456,8 +1480,8 @@ fn receive_opening_anchor(state: &Path, progress: &Path, book: &ShelfBook, bindi
     if (!log.account.is_empty() && log.account != account) || log.attempted.contains_key(binding) {
         return Ok(false);
     }
-    let (path, local, px) = position(progress, book)?;
     let seen = log.books.get(binding);
+    let (path, local, px) = position(progress, book, seen)?;
     if seen.is_some_and(|s| s.resolved || conflict(s)) ||
         seen.and_then(|s| s.local.as_ref()) != local.as_ref() ||
         (local.is_none() && path.try_exists()?) || local.as_ref() == Some(&anchor) {
@@ -1677,7 +1701,7 @@ pub(super) async fn select(
     if !read_shelf(state)?.iter().any(|b| b.id == id && &b.binding == target) { return Ok(changed); }
     let mut journal = journal(state)?;
     let Some(seen) = journal.books.get_mut(binding).filter(|seen| conflict(seen)) else { return Ok(changed); };
-    let (path, local, px) = position(progress, row)?;
+    let (path, local, px) = position(progress, row, Some(seen))?;
     // The ID is opaque to the UI. Bind it to *all* options, including the
     // actual local bookmark, so a still-valid remote revision cannot clobber
     // a page turn, an account change or a newer merge behind the open panel.

@@ -33,6 +33,8 @@ class CharsetPages(ReplayHandler):
 
     def do_GET(self):
         self.server.calls.append(self.path)
+        if self.path in self.server.overrides:
+            return self.reply(*self.server.overrides[self.path])
         if self.path == '/json/search?' + QUERY:
             return self.reply(self.routes['/json/search'], 'application/json; charset="UTF-8"')
         if self.path == '/json/book':
@@ -70,6 +72,7 @@ class CharsetPages(ReplayHandler):
 def replay():
     with ThreadingHTTPServer(('127.0.0.1', 0), CharsetPages) as server:
         server.calls = []
+        server.overrides = {}
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -86,6 +89,68 @@ def source_rule(origin):
     spec['ruleBookInfo'] = {'name': '@css:h1@text', 'author': '@css:p@text', 'tocUrl': '@css:a@href'}
     spec['ruleContent']['content'] = '@css:article@textNodes'
     return spec
+
+
+def verify_mislabeled(command, server, origin):
+    def run(op, **fields):
+        reply = request(command, op, **fields)
+        assert reply['ok'], (op, reply, server.calls[-2:])
+        return reply['result']
+
+    # Big5 bytes may also pass a GB18030 check. Prefer the document's
+    # declaration over a generic guess.
+    title = '燈塔上的風'
+    body = f'<h1>{title}</h1><p>作者</p><a href="toc">目錄</a>'
+    routes = CharsetPages.routes
+    server.overrides = {
+        '/json/search?' + QUERY: (routes['/json/search'], 'application/json; charset=utf-8', 'gbk'),
+        '/json/book': (html(body, '<meta charset="big5">'), 'text/html; charset=utf-8', 'big5'),
+        '/json/toc': (routes['/json/toc'], 'application/json; charset=gb2312', 'utf-8'),
+        '/json/extra': (title, 'text/plain; charset=utf-8', 'big5'),
+    }
+    for i, (_, text) in enumerate(CHAPTERS, 1):
+        article = '<article>' + '<br>'.join(text.splitlines()) + '</article>'
+        if i == 1:
+            # A long ASCII prefix must not hide the error later in the body.
+            page = html('<!--' + 'x' * 9000 + '-->' + article, '<meta charset="gbk">')
+            response = (page, 'text/html; charset=utf-8', 'gbk')
+        else:
+            response = (html(article, '<meta charset="gbk">'), 'text/html', 'utf-8')
+        server.overrides[f'/json/chapter-{i}'] = response
+
+    spec = source_rule(origin)
+    spec['ruleBookInfo']['intro'] = """@js:(function() {
+        const path = source.key+'/extra,'+JSON.stringify({charset:'big5'});
+        return java.ajax(path)+'|'+java.connect(path).body();
+    })()"""
+    source, = run('import', sources=spec)['files']
+    hit, = run('search', source=source, key=KEYWORD, page=1)
+    assert (hit['name'], hit['author']) == (BOOK, AUTHOR), hit
+    book = run('detail', source=source, url=hit['bookUrl'])
+    assert (book['name'], book['author'], book['intro']) == (title, '作者', title+'|'+title), book
+    toc = run('toc', source=source, url=book['tocUrl'])
+    assert [item['name'] for item in toc] == [name for name, _ in CHAPTERS], toc
+    offline = []
+    for i, chapter in enumerate(toc):
+        fields = dict(source=source, url=chapter['url'], next=toc[1-i]['url'])
+        if i == 0:
+            # Existing cached text is replaced on the user's explicit refresh.
+            path = '/json/chapter-1'
+            response = server.overrides[path]
+            server.overrides[path] = (html('<article>旧缓存</article>'), 'text/html; charset=utf-8')
+            assert run('content', **fields) == {'body': '旧缓存'}
+            server.overrides[path] = response
+            result = run('content', refresh=True, **fields)
+        else:
+            result = run('content', **fields)
+        assert result == {'body': CHAPTERS[i][1]}, result
+        offline.append((fields, result))
+    assert server.calls == [
+        '/json/search?' + QUERY, '/json/book', '/json/extra', '/json/extra',
+        '/json/toc', '/json/chapter-1', '/json/chapter-1', '/json/chapter-2',
+    ], server.calls
+    print('Mislabeled search, Big5 detail, script responses, catalog and both chapters passed')
+    return offline
 
 
 def verify(command, server, origin):
@@ -188,11 +253,18 @@ def verify(command, server, origin):
     for response in [
         (html(body, meta + '<meta charset="Big5">'), 'text/html; charset=bad-label', 'big5'),
         ('<?xml version="1.0" encoding="big5"?>' + html(body), 'application/xhtml+xml', 'big5'),
+        ('<?xml version="1.0" encoding="big5"?>' + html(body), 'application/xhtml+xml; charset=utf-8', 'big5'),
         (html(body), 'text/html; Charset = "Big5"', 'big5'),
     ]:
         server.extra = response
         book = run('detail', source=source, url=origin + '/json/extra')
         assert book['name'] == name, (response, book)
+    # Both decoders can consume this input. The valid HTTP header still wins.
+    server.extra = (html('<h1>海风</h1>', '<meta charset="gbk">'), 'text/html; charset=utf-8')
+    assert run('detail', source=source, url=origin + '/json/extra')['name'] == '海风'
+    # No lossless alternative. Keep the readable part in the original charset.
+    server.extra = (b'<h1>' + '海风'.encode('gbk') + b'\x81</h1>', 'text/html; charset=gbk')
+    assert run('detail', source=source, url=origin + '/json/extra')['name'] == '海风�'
     server.extra = (html('<h1>𠀀与海风</h1>'), 'text/html', 'gb18030')
     book = run('detail', source=source, url=origin + '/json/extra')
     assert book['name'] == '𠀀与海风', book
@@ -215,4 +287,9 @@ if __name__ == '__main__':
         with replay() as (server, origin):
             fields, expected = verify(command, server, origin)
         assert request(command, 'content', cached_read=True, **fields)['result'] == expected
+        command = [str(args.worker.resolve()), str(Path(tmp) / 'mislabeled')]
+        with replay() as (server, origin):
+            offline = verify_mislabeled(command, server, origin)
+        for fields, expected in offline:
+            assert request(command, 'content', cached_read=True, **fields)['result'] == expected
         print('Offline reopening passed')

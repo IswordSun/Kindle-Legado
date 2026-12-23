@@ -9,6 +9,7 @@ mkdir -p "$output"
 
 sources=("$root/native/reader.c" "$root/native/reader_chrome.c" "$root/native/book.c" "$root/native/worker.c"
          "$root/native/fixed_pages.c" "$root/native/epub.c" "$root/native/epub_document.c" "$root/native/image.c"
+         "$root/native/chapter_images.c"
          "$root/native/text_projection.c" "$root/native/reader_script.c"
          "$core/chapter/document.c" "$core/protocol/json_util.c")
 for source in reader/{reader,font,fontcatalog,settings,footnotes,layout,epub_hyphen}.c \

@@ -111,6 +111,9 @@ def main():
                 saved.update(chapter=chapter["url"], offset=3, px=48)
                 position.write_text(json.dumps(saved))
                 preview("legacy-fallback", 2, 0)
+                assert json.loads(position.read_text()) == saved
+                # Explicitly select the chapter start for the cache repair scenario.
+                position.write_text(json.dumps(dict(saved, offset=0)))
                 second = preview("second", 2, 0)
                 complete_body = CHAPTERS[1][1] + "\n" + FINAL_PARAGRAPH
                 complete = {"ok": True, "result": {"body": complete_body}}
@@ -177,12 +180,16 @@ def main():
         assert json.loads(position.read_text())["offset"] == shifted
         # The same passage in two places is insufficient to recover a position.
         last_cache.write_text(added_prefix + complete_body + "\n" + complete_body)
+        shifted_position = position.read_bytes()
         preview("ambiguous-context", 2, 0)
-        assert json.loads(position.read_text())["offset"] == 0
+        assert position.read_bytes() == shifted_position
+        last_cache.write_text(added_prefix + complete_body)
+        preview("recovered-context", 2, shifted)
 
         lead = "港口 夜里。\n"
         paragraph = "她拆开没有署名的 信，船只在黎明前靠岸。"
         last_cache.write_text(lead + paragraph)
+        position.write_text(json.dumps(dict(saved, offset=0, context="")))
         preview("before-nbsp", 2, 0)
         saved = json.loads(position.read_text())
         old_anchor = len(lead.encode())
@@ -203,10 +210,12 @@ def main():
         last_cache.write_text(refreshed_lead + refreshed + "\n" + refreshed)
         position.write_bytes(old_position)
         preview("ambiguous-nbsp", 2, 0)
+        assert position.read_bytes() == old_position
 
         spaced = "她拆开 \u00a0没有署名的\t信，船只在黎明前靠岸。"
         compact = "她拆开没有署名的信，船只在黎明前靠岸。"
         last_cache.write_text(lead + spaced)
+        position.write_text(json.dumps(dict(saved, offset=0, context="")))
         preview("before-inline-spaces", 2, 0)
         saved = json.loads(position.read_text())
         saved["offset"] = old_anchor
@@ -225,14 +234,20 @@ def main():
         last_cache.write_text(refreshed_lead + compact + "\n" + compact.replace("船只", "船 只"))
         position.write_bytes(spaced_position)
         preview("ambiguous-inline-spaces", 2, 0)
-        last_cache.write_text(refreshed_lead + compact.replace("没有", "\n没有"))
-        position.write_bytes(spaced_position)
-        preview("changed-paragraph-boundary", 2, 0)
+        assert position.read_bytes() == spaced_position
+        # Even a verbatim occurrence competes with a re-paragraphed copy.
+        reflowed = compact.replace("没有", "\n　没有")
+        last_cache.write_text(refreshed_lead + spaced + "\n" + reflowed)
+        preview("ambiguous-paragraph-boundary", 2, 0)
+        assert position.read_bytes() == spaced_position
+        last_cache.write_text(refreshed_lead + reflowed)
+        preview("changed-paragraph-boundary", 2, refreshed_anchor)
 
         saved = json.loads(position.read_text())
+        assert saved["context"] == reflowed
         # Recover cosmetic legacy settings without resetting the chapter.
         position.write_text(json.dumps(dict(saved, px=999, finishedChapter=saved["chapter"])))
-        preview("legacy-font", 2, 0)
+        preview("legacy-font", 2, refreshed_anchor)
         recovered = json.loads(position.read_text())
         assert recovered["finishedChapter"] == saved["chapter"]
         assert recovered["chapter"] == saved["chapter"] and recovered["px"] != 999

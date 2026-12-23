@@ -125,7 +125,69 @@ static int request_toc(const kl_book *book, const char *options, int background,
 
 int kl_book_request_toc(const kl_book *book, int refresh, int background, kl_worker *worker,
                         const char *program, const char *state) {
-    return request_toc(book, refresh ? ",\"refresh\":true" : "", background, worker, program, state);
+    const char *options = refresh ? ",\"refresh\":true" : "";
+    if (!background && strcmp(book->source, KL_LOCAL_SOURCE) && book->book_url[0])
+        options = refresh ? ",\"refresh\":true,\"include_updates\":true" : ",\"include_updates\":true";
+    return request_toc(book, options, background, worker, program, state);
+}
+
+int kl_book_request_updates(const kl_book *book, kl_worker *worker, const char *program, const char *state) {
+    return request_toc(book, ",\"offline_updates\":true", 1, worker, program, state);
+}
+
+static int request_batch(const kl_book *book, kl_batch_mode mode, size_t first, size_t hits,
+                         kl_worker *worker, const char *program, const char *state) {
+    // Keep the request well below the worker's 1 MiB limit, even with escaped URLs.
+    enum { CAP = 128 * 1024 };
+    char *request = malloc(CAP);
+    if (!request) return -1;
+    const char *keys[] = {"source", "book_url", "toc_url"};
+    const char *values[] = {book->source, book->book_url, book->toc_url};
+    size_t n = hits ? (size_t)snprintf(request, CAP, "{\"op\":\"list_cached\",\"limit\":%zu", hits) :
+        (size_t)snprintf(request, CAP, "{\"op\":\"%s\"", mode == KL_BATCH_SEARCH ? "scan_cached" : "check_cached");
+    for (int i = 0; i < 3; i++) {
+        int prefix = snprintf(request + n, CAP - n, ",\"%s\":", keys[i]);
+        if (prefix < 0 || (size_t)prefix >= CAP - n) goto fail;
+        n += (size_t)prefix;
+        if (kl_core_json_quote(values[i], request + n, CAP - n)) goto fail;
+        n += strlen(request + n);
+    }
+    static const char urls[] = ",\"urls\":[";
+    if (sizeof(urls) > CAP - n) goto fail;
+    memcpy(request + n, urls, sizeof(urls) - 1);
+    n += sizeof(urls) - 1;
+    int count = 0, limit = mode == KL_BATCH_SEARCH ? 512 : KL_OFFLINE_BATCH;
+    // Keep early and densely cached pages cheap to encode. A gap at the
+    // end of the checked prefix warrants looking farther ahead.
+    if (hits && first >= KL_OFFLINE_BATCH && first < book->linear_count &&
+        !book->chapters[first - 1].offline_ready) limit = KL_DIRECTORY_BATCH;
+    for (size_t i = first; i < book->linear_count && count < limit; ++i) {
+        if (mode == KL_BATCH_UPDATES && !book->chapters[i].new_chapter) continue;
+        size_t at = n + (count != 0);
+        if (at + 6 >= CAP || kl_core_json_quote(book->chapters[i].url, request + at, CAP - at - 2)) break;
+        if (at > n) request[n] = ',';
+        n = at + strlen(request + at);
+        ++count;
+    }
+    if (!count) goto fail;
+    memcpy(request + n, "]}", 2);
+    if (kl_worker_start_background(worker, program, state, request, n + 2)) goto fail;
+    free(request);
+    return count;
+fail:
+    free(request);
+    return -1;
+}
+
+int kl_book_request_batch(const kl_book *book, kl_batch_mode mode, size_t first, kl_worker *worker,
+                          const char *program, const char *state) {
+    return request_batch(book, mode, first, 0, worker, program, state);
+}
+
+int kl_book_request_cached_page(const kl_book *book, size_t first, size_t hits, kl_worker *worker,
+                                const char *program, const char *state) {
+    if (!hits || hits > KL_OFFLINE_BATCH) return -1;
+    return request_batch(book, KL_BATCH_VERIFY, first, hits, worker, program, state);
 }
 
 int kl_book_request_window(const kl_book *book, const char *anchor, size_t count, kl_worker *worker,
@@ -149,13 +211,14 @@ int kl_book_request(const kl_book *book, size_t index, kl_content_mode mode, kl_
     char fields[KL_BOOK_FIELDS_CAP];
     if (kl_book_script_fields(book, index, fields)) return -1;
     char request[sizeof(source) + sizeof(url) + sizeof(book_url) + sizeof(toc_url) +
-                 sizeof(fields) + 160];
+                 sizeof(fields) + 192];
     const char *option = mode == KL_CONTENT_REFRESH ? ",\"refresh\":true" :
                          mode == KL_CONTENT_CACHE ? ",\"cache_only\":true" :
+                         mode == KL_CONTENT_OFFLINE_OPEN ? ",\"offline_open\":true" :
                          mode == KL_CONTENT_CACHED_READ ? ",\"cached_read\":true" : ",\"mark_read\":true";
     int length = snprintf(request, sizeof(request),
                           "{\"op\":\"content\",\"source\":%s,\"url\":%s,\"book_url\":%s,\"toc_url\":%s,"
-                          "%s%s%s}",
+                          "\"accept_image_refs\":true,%s%s%s}",
                           source, url, book_url, toc_url, fields, option,
                           accept_body_base64 ? ",\"accept_body_base64\":true" : "");
     if (length < 0 || (size_t)length >= sizeof(request)) return -1;
@@ -173,7 +236,7 @@ static char *display_label(kl_core_json_span field) {
 static int chapter(const char *json, size_t length, void *context) {
     kl_book *book = context;
     enum { URL, NAME, VOLUME, OPENING, LINEAR_BEFORE, FIXED_PAGE, FIXED_ORIENTATION,
-           ORIENTATION, BYTES, HASH, DISPLAY_NAME, DISPLAY_VOLUME, IS_VIP, VIP, OFFLINE_READY };
+           ORIENTATION, BYTES, HASH, DISPLAY_NAME, DISPLAY_VOLUME, IS_VIP, VIP, OFFLINE_READY, NEW_CHAPTER };
     kl_core_json_field fields[] = {
         [URL] = {.key = "url"},
         [NAME] = {.key = "name"},
@@ -190,6 +253,7 @@ static int chapter(const char *json, size_t length, void *context) {
         [IS_VIP] = {.key = "isVip"},
         [VIP] = {.key = "vip"},
         [OFFLINE_READY] = {.key = "offlineReady"},
+        [NEW_CHAPTER] = {.key = "newChapter"},
     };
     if (kl_core_json_fields(json, length, fields, sizeof(fields) / sizeof(fields[0]))) return -1;
     char url[KL_URL_CAP], name[256], volume[256], opening[KL_URL_CAP];
@@ -216,6 +280,8 @@ static int chapter(const char *json, size_t length, void *context) {
         (void)kl_core_json_span_bool(fields[VIP].value, &next.is_vip);
     (void)kl_core_json_span_bool(fields[FIXED_PAGE].value, &next.fixed_page);
     (void)kl_core_json_span_bool(fields[OFFLINE_READY].value, &next.offline_ready);
+    if (!kl_core_json_span_bool(fields[NEW_CHAPTER].value, &next.new_chapter) && next.new_chapter)
+        book->new_count++;
     int read_orientation = kl_core_json_span_int(fields[FIXED_ORIENTATION].value, &orientation);
     if (read_orientation) read_orientation = kl_core_json_span_int(fields[ORIENTATION].value, &orientation);
     if (!read_orientation && orientation >= 1 && orientation <= 2)
@@ -254,6 +320,31 @@ int kl_book_cached(const kl_worker *worker) {
     return valid_reply(worker) && !kl_core_json_bool(worker->reply, worker->length, "result.cached", &cached) && cached;
 }
 
+static int take_flags(kl_book *book, const kl_worker *worker, size_t first, size_t requested,
+                      int updates, int partial) {
+    char ready[KL_DIRECTORY_BATCH + 1];
+    if (!requested || requested > (partial ? KL_DIRECTORY_BATCH : KL_OFFLINE_BATCH) ||
+        !valid_reply(worker) ||
+        kl_core_json_str(worker->reply, worker->length, "result.ready", ready, sizeof(ready))) return -1;
+    size_t count = strlen(ready);
+    if (!count || count > requested || (!partial && count != requested) || strspn(ready, "01") != count ||
+        first >= book->linear_count || count > book->linear_count - first) return -1;
+    size_t at = 0;
+    for (size_t i = first; i < book->linear_count && at < count; ++i) {
+        if (updates && !book->chapters[i].new_chapter) continue;
+        book->chapters[i].offline_ready = ready[at++] == '1';
+    }
+    return at == count ? (int)count : -1;
+}
+
+int kl_book_take_checked(kl_book *book, const kl_worker *worker, size_t first, size_t count, int updates) {
+    return take_flags(book, worker, first, count, updates, 0) < 0 ? -1 : 0;
+}
+
+int kl_book_take_cached_page(kl_book *book, const kl_worker *worker, size_t first, size_t requested) {
+    return take_flags(book, worker, first, requested, 0, 1);
+}
+
 time_t kl_book_retry_at(const kl_worker *worker, time_t now) {
     long seconds;
     if (now < 0 || !worker->reply || kl_core_json_int(worker->reply, worker->length, "retryAfterSeconds", &seconds) ||
@@ -278,6 +369,7 @@ const char *kl_book_rule_problem(const char *code) {
     if (!strcmp(code, "SOURCE_VERIFICATION_REQUIRED")) return "书源需要验证码";
     if (!strcmp(code, "SOURCE_LOGIN_CHECK_FAILED")) return "书源登录检查失败";
     if (!strcmp(code, "SOURCE_PAGE_TOO_LARGE")) return "书源页面过大";
+    if (!strcmp(code, "SOURCE_PAGE_INCOMPLETE")) return "书源页面不完整，请重试";
     if (!strcmp(code, "CHAPTER_ENCODING_REQUIRED")) return "章节无法读取";
     return NULL;
 }
@@ -418,6 +510,7 @@ int kl_book_take_toc(kl_book *book, const kl_worker *worker) {
     }
     book->chapters = toc.chapters;
     book->count = toc.count;
+    book->new_count = toc.new_count;
     book->linear_count = toc.linear_count;
     book->capacity = toc.capacity;
     book->navigation = toc.navigation;
@@ -830,6 +923,14 @@ int kl_book_position_path(char *path, size_t capacity, const char *progress, con
     return length < 0 || (size_t)length >= capacity ? -1 : 0;
 }
 
+static int valid_document(const char *document) {
+    return strlen(document) == 16 && strspn(document, "0123456789abcdef") == 16;
+}
+
+static int at_destination(const kl_relocation *move, const char *document, size_t anchor) {
+    return move->document[0] && move->at_anchor == anchor && !strcmp(move->at_document, document);
+}
+
 int kl_book_read_position(const char *path, const char *expected_source, const char *expected_toc, kl_position *position) {
     *position = (kl_position){.px = 42};
     size_t length;
@@ -853,6 +954,20 @@ int kl_book_read_position(const char *path, const char *expected_source, const c
         saved.context[0] = '\0';
     if (valid && kl_core_json_str(json, length, "finishedChapter", saved.finished_chapter, sizeof(saved.finished_chapter)))
         saved.finished_chapter[0] = '\0';
+    if (valid && strstr(json, "\"relocated\"")) {
+        kl_relocation move = {0};
+        int64_t from, at;
+        if (!kl_core_json_str(json, length, "relocated.document", move.document, sizeof(move.document)) &&
+            valid_document(move.document) &&
+            !kl_core_json_int64(json, length, "relocated.offset", &from) && from >= 0 && from <= KL_CHAPTER_LIMIT &&
+            !kl_core_json_str(json, length, "relocated.atDocument", move.at_document, sizeof(move.at_document)) &&
+            !strcmp(move.at_document, saved.document) &&
+            !kl_core_json_int64(json, length, "relocated.atOffset", &at) && at == offset) {
+            move.anchor = (size_t)from;
+            move.at_anchor = (size_t)at;
+            saved.relocated = move;
+        }
+    }
     free(json);
     if (!valid) return -1;
     saved.px = (unsigned)px;
@@ -883,8 +998,10 @@ static FILE *begin_save(const char *path, char *temp, size_t capacity) {
     if (fd < 0) return NULL;
     FILE *file = fdopen(fd, "w");
     if (!file) {
+        int error = errno;
         close(fd);
         unlink(temp);
+        errno = error;
     }
     return file;
 }
@@ -921,9 +1038,16 @@ static int sync_saved_file(const char *path) {
 
 static int finish_save(FILE *file, const char *temp, const char *path, int ok) {
     ok = ok && fflush(file) == 0 && fsync(fileno(file)) == 0;
-    if (fclose(file)) ok = 0;
+    /* Preserve the write failure through close and staging-file cleanup. */
+    int error = ok ? 0 : errno;
+    if (fclose(file) && ok) {
+        error = errno;
+        ok = 0;
+    }
     if (!ok || rename(temp, path)) {
+        if (ok) error = errno;
         unlink(temp);
+        errno = error;
         return -1;
     }
     return sync_saved_file(path);
@@ -1034,12 +1158,15 @@ static void position_context(const kl_core_reader *reader, char context[KL_POSIT
 }
 
 int kl_book_save(const kl_book *book, size_t index, const kl_core_reader *reader, const char *path,
-                 const char *finished_chapter) {
+                 const char *finished_chapter, kl_relocation *relocated) {
     char source[6 * sizeof(book->source) + 3], toc[6 * KL_URL_CAP + 3], url[6 * KL_URL_CAP + 3];
     char finished[6 * KL_URL_CAP + 3];
     char context[KL_POSITION_CONTEXT + 1], quoted_context[6 * KL_POSITION_CONTEXT + 3];
     size_t anchor = kl_reader_original_anchor(reader);
     if (anchor == SIZE_MAX) return -1;
+    char document[17];
+    snprintf(document, sizeof(document), "%016" PRIx64, kl_reader_original(reader).hash);
+    if (relocated && !at_destination(relocated, document, anchor)) *relocated = (kl_relocation){0};
     position_context(reader, context);
     if (index >= book->count || kl_core_json_quote(book->source, source, sizeof(source)) < 0 ||
         kl_core_json_quote(book->toc_url, toc, sizeof(toc)) < 0 ||
@@ -1051,8 +1178,12 @@ int kl_book_save(const kl_book *book, size_t index, const kl_core_reader *reader
     FILE *file = begin_save(path, temp, sizeof(temp));
     if (!file) return -1;
     int ok = fprintf(file, "{\"version\":1,\"source\":%s,\"toc\":%s,\"chapter\":%s,"
-                    "\"document\":\"%016" PRIx64 "\",\"offset\":%zu,\"px\":%u,\"context\":%s",
-                    source, toc, url, kl_reader_original(reader).hash, anchor, reader->px, quoted_context) > 0;
+                    "\"document\":\"%s\",\"offset\":%zu,\"px\":%u,\"context\":%s",
+                    source, toc, url, document, anchor, reader->px, quoted_context) > 0;
+    if (ok && relocated && relocated->document[0])
+        ok = fprintf(file, ",\"relocated\":{\"document\":\"%s\",\"offset\":%zu,"
+                     "\"atDocument\":\"%s\",\"atOffset\":%zu}",
+                     relocated->document, relocated->anchor, document, anchor) > 0;
     if (ok && complete) ok = fprintf(file, ",\"finishedChapter\":%s", finished) > 0;
     if (ok) ok = fputs("}\n", file) != EOF;
     return finish_save(file, temp, path, ok);
@@ -1142,84 +1273,52 @@ static int restore_anchor(kl_core_reader *reader, size_t anchor) {
     return 0;
 }
 
-static size_t horizontal_space_width(const char *text) {
-    if (*text == ' ' || *text == '\t') return 1;
-    return (unsigned char)text[0] == 0xc2 && (unsigned char)text[1] == 0xa0 ? 2 : 0;
+static int restore_context(kl_core_reader *reader, const char *context) {
+    kl_text_view original = kl_reader_original(reader);
+    kl_passage match = kl_text_find_passage(original.text, "", context, "", MIN_POSITION_CONTEXT);
+    return match.start == SIZE_MAX ? -1 : restore_anchor(reader, match.start);
 }
 
-static size_t normalize_context_spaces(char *output, const char *text, int ignore_spacing) {
-    char *start = output;
-    while (*text) {
-        size_t space = horizontal_space_width(text);
-        if (!space || !ignore_spacing) *output++ = space == 2 ? ' ' : *text;
-        text += space ? space : 1;
+/* Keep the original endpoint across repeated opens and chapter refreshes.
+   A failed lookup or an explicit navigation must never acquire this hint. */
+static void track_relocation(kl_relocation *move, const char *document, size_t anchor,
+                             const kl_core_reader *reader) {
+    if (!at_destination(move, document, anchor)) {
+        *move = (kl_relocation){0};
+        if (!valid_document(document) || anchor == SIZE_MAX) return;
+        memcpy(move->document, document, sizeof(move->document));
+        move->anchor = anchor;
     }
-    *output = '\0';
-    return (size_t)(output - start);
+    snprintf(move->at_document, sizeof(move->at_document), "%016" PRIx64, kl_reader_original(reader).hash);
+    move->at_anchor = kl_reader_original_anchor(reader);
+    if (!strcmp(move->document, move->at_document) || move->at_anchor == SIZE_MAX)
+        *move = (kl_relocation){0};
 }
 
-static int context_offset(const char *text, const char *context, size_t *offset) {
-    const char *match = strstr(text, context);
-    if (!match) return 1;
-    if (strstr(match + 1, context)) return -1;
-    *offset = (size_t)(match - text);
+int kl_book_restore(const kl_position *position, kl_core_reader *reader, kl_relocation *relocated) {
+    char document[17];
+    snprintf(document, sizeof(document), "%016" PRIx64, kl_reader_original(reader).hash);
+    if (position->anchor && (!strcmp(document, position->document) ?
+        restore_anchor(reader, position->anchor) : restore_context(reader, position->context))) return -1;
+    *relocated = position->relocated;
+    track_relocation(relocated, position->document, position->anchor, reader);
     return 0;
 }
 
-static size_t original_context_offset(const char *text, size_t normalized_offset, int ignore_spacing) {
-    const char *p = text;
-    while (*p) {
-        size_t space = horizontal_space_width(p);
-        if (!space || !ignore_spacing) {
-            if (!normalized_offset) break;
-            normalized_offset--;
-        }
-        p += space ? space : 1;
-    }
-    return (size_t)(p - text);
-}
-
-/* Book bodies are NUL-terminated. A repeated passage cannot locate a bookmark. */
-static int restore_context(kl_core_reader *reader, const char *context) {
-    if (strlen(context) < MIN_POSITION_CONTEXT) return -1;
-    size_t offset;
-    kl_text_view original = kl_reader_original(reader);
-    int result = context_offset(original.text, context, &offset);
-    if (result <= 0) return result ? -1 : restore_anchor(reader, offset);
-
-    char *normalized = malloc(original.length + 1);
-    if (!normalized) return -1;
-    /* Prefer equivalent spaces first. Then allow added or removed horizontal
-       whitespace, keeping paragraph boundaries and requiring a unique match. */
-    for (int ignore_spacing = 0; ignore_spacing <= 1; ignore_spacing++) {
-        char needle[KL_POSITION_CONTEXT + 1];
-        if (normalize_context_spaces(needle, context, ignore_spacing) < MIN_POSITION_CONTEXT) break;
-        normalize_context_spaces(normalized, original.text, ignore_spacing);
-        result = context_offset(normalized, needle, &offset);
-        if (!result) {
-            size_t anchor = original_context_offset(original.text, offset, ignore_spacing);
-            result = restore_anchor(reader, anchor);
-        }
-        if (result <= 0) break;
-    }
-    free(normalized);
-    return result ? -1 : 0;
-}
-
-int kl_book_restore(const kl_position *position, kl_core_reader *reader) {
-    if (!position->anchor) return 0;
-    char document[17];
-    snprintf(document, sizeof(document), "%016" PRIx64, kl_reader_original(reader).hash);
-    if (!strcmp(document, position->document)) return restore_anchor(reader, position->anchor);
-    return restore_context(reader, position->context);
-}
-
-int kl_book_relocate(const kl_core_reader *previous, kl_core_reader *reader) {
-    if (!previous->anchor) return 0;
+int kl_book_relocate(const kl_core_reader *previous, kl_core_reader *reader, kl_relocation *relocated) {
     kl_text_view before = kl_reader_original(previous), after = kl_reader_original(reader);
-    if (before.length <= after.length && !memcmp(before.text, after.text, before.length))
-        return restore_anchor(reader, kl_reader_original_anchor(previous));
-    char context[KL_POSITION_CONTEXT + 1];
-    position_context(previous, context);
-    return restore_context(reader, context);
+    size_t anchor = kl_reader_original_anchor(previous);
+    if (previous->anchor) {
+        if (before.length <= after.length && !memcmp(before.text, after.text, before.length)) {
+            if (restore_anchor(reader, anchor)) return -1;
+        } else {
+            char context[KL_POSITION_CONTEXT + 1];
+            position_context(previous, context);
+            if (restore_context(reader, context)) return -1;
+        }
+    }
+    char document[17];
+    snprintf(document, sizeof(document), "%016" PRIx64, before.hash);
+    track_relocation(relocated, document, anchor, reader);
+    return 0;
 }

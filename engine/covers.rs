@@ -19,6 +19,7 @@ pub(super) const SHARED_COVER_LIMIT: usize = 208 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 unsafe extern "C" {
+    fn kl_check_illustration(bytes: *const u8, len: c_int) -> c_int;
     fn stbi_info_from_memory(bytes: *const u8, len: c_int, w: *mut c_int, h: *mut c_int, n: *mut c_int) -> c_int;
     fn stbi_load_from_memory(bytes: *const u8, len: c_int, w: *mut c_int, h: *mut c_int, n: *mut c_int, channels: c_int) -> *mut u8;
     fn stbi_image_free(pixels: *mut c_void);
@@ -68,6 +69,42 @@ fn png_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     output.extend(crc.sum().to_be_bytes());
 }
 
+fn png_image(w: usize, h: usize, color: u8, data: &[u8]) -> Vec<u8> {
+    let mut header = Vec::with_capacity(13);
+    header.extend((w as u32).to_be_bytes());
+    header.extend((h as u32).to_be_bytes());
+    header.extend([8, color, 0, 0, 0]);
+    let mut png = PNG_SIGNATURE.to_vec();
+    png_chunk(&mut png, b"IHDR", &header);
+    png_chunk(&mut png, b"IDAT", data);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+// Only BMP needs conversion for an EPUB. Keep the original color and resolution,
+// and stream scanlines into zlib instead of allocating another RGBA bitmap.
+pub(super) fn epub_illustration(bytes: &[u8]) -> io::Result<Option<std::borrow::Cow<'_, [u8]>>> {
+    // The native check bounds the decode to one megapixel and rejects truncated files.
+    if bytes.len() > 256 * 1024 || unsafe { kl_check_illustration(bytes.as_ptr(), bytes.len() as c_int) } == 0 {
+        return Ok(None);
+    }
+    if !bytes.starts_with(b"BM") { return Ok(Some(bytes.into())); }
+    let (mut w, mut h, mut channels) = (0, 0, 0);
+    let pixels = unsafe { stbi_load_from_memory(bytes.as_ptr(), bytes.len() as c_int, &mut w, &mut h, &mut channels, 4) };
+    if pixels.is_null() { return Ok(None); }
+    let (w, h) = (w as usize, h as usize);
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    // stb owns w*h RGBA pixels until the free below, including on a write error.
+    let rows = unsafe { std::slice::from_raw_parts(pixels, w * h * 4) };
+    let result = rows.chunks_exact(w * 4).try_for_each(|row| {
+        encoder.write_all(&[0])?;
+        encoder.write_all(row)
+    });
+    unsafe { stbi_image_free(pixels.cast()); }
+    result?;
+    Ok(Some(png_image(w, h, 6, &encoder.finish()?).into()))
+}
+
 pub(super) fn shared_thumbnail(state: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     if !is_cover_file(name) { return Ok(None); }
     let path = state.join("reader/cache/covers").join(name);
@@ -114,14 +151,7 @@ pub(super) fn thumbnail(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
     unsafe { stbi_image_free(source.cast()); }
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(&scanlines)?;
-    let mut header = Vec::with_capacity(13);
-    header.extend((out_w as u32).to_be_bytes());
-    header.extend((out_h as u32).to_be_bytes());
-    header.extend([8, 0, 0, 0, 0]);
-    let mut png = PNG_SIGNATURE.to_vec();
-    png_chunk(&mut png, b"IHDR", &header);
-    png_chunk(&mut png, b"IDAT", &encoder.finish()?);
-    png_chunk(&mut png, b"IEND", &[]);
+    let png = png_image(out_w, out_h, 0, &encoder.finish()?);
     Ok((png.len() <= SHARED_COVER_LIMIT).then_some(png))
 }
 

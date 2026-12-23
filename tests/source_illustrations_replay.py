@@ -119,11 +119,13 @@ def verify(worker, server, origin, root):
     return key, first
 
 
-def preview(reader, font, root, worker, expected=None):
+def preview(reader, font, root, worker, expected=None, images=3, planes=None):
     image = root/"chapter.pgm"
     result = subprocess.run([reader, "--book", font, root/"book.json", *worker, root/"position.json", image],
                             text=True, check=True, capture_output=True, timeout=30)
-    assert "chapter images=3" in result.stdout and "chapter footnotes=1" in result.stdout, result.stdout
+    assert f"chapter images={images}" in result.stdout and "chapter footnotes=1" in result.stdout, result.stdout
+    if planes is not None:
+        assert f"chapter images={images} planes={planes}" in result.stdout, result.stdout
     if expected is not None:
         assert f"offset={expected} px=" in result.stdout, result.stdout
     return image.read_bytes()
@@ -187,4 +189,22 @@ if __name__ == "__main__":
                     assert current["offset"] == raw and current["document"] == saved["document"]
                     assert "〔插图〕" not in current["context"]
             print("Three centered pictures and identical page layout across two offline opens")
+            # Another device has the same words with a different paragraph break.
+            # The first anchor straddles an image. The second text has been removed.
+            for context, found in (("海面亮起一盏灯。　小船靠岸。\r\n船上的人回家了。", True),
+                                   ("这是一段已经被作者删除的文字。", False)):
+                old = dict(saved, document="1234567890abcdef", offset=81, context=context)
+                old.pop("finishedChapter", None)
+                position.write_text(json.dumps(old))
+                before = position.read_bytes()
+                for _ in range(2):
+                    shown = first["body"].encode().index("海面".encode()) if found else 0
+                    preview(args.reader, args.font, root, worker, shown)
+                    if found:
+                        current = json.loads(position.read_bytes())
+                        assert current["offset"] == prose.encode().index("海面".encode())
+                        assert current["document"] == document_id(prose)
+                    else:
+                        assert position.read_bytes() == before, "chapter start replaced an unresolved position"
+            print("Reflowed prose restored across pictures, absent passage left progress untouched")
         print("Server stopped, reopened cached text and images")

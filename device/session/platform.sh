@@ -9,7 +9,10 @@ check_gui_setup() {
  if GUI_SETUP_STATUS=$(initctl status framework_setup 2>&1); then
   case "$GUI_SETUP_STATUS" in
    'framework_setup stop/waiting') GUI_SETUP_REASON=ready; return 0;;
-   'framework_setup start/'*|'framework_setup stop/'*) GUI_SETUP_REASON=framework-setup-in-progress;;
+   'framework_setup start/starting'|'framework_setup start/pre-start'|'framework_setup start/spawned'|\
+   'framework_setup start/post-start'|'framework_setup start/running'|'framework_setup start/running, process '[0-9]*|\
+   'framework_setup stop/pre-stop'|'framework_setup stop/stopping'|'framework_setup stop/killed'|\
+   'framework_setup stop/post-stop') GUI_SETUP_REASON=framework-setup-in-progress;;
    *) GUI_SETUP_REASON=framework-setup-unknown-status;;
   esac
  else

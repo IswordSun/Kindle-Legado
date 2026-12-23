@@ -45,7 +45,7 @@ int kl_auto_sync_checkpoint(kl_auto_sync *sync, int power_fd);
 typedef struct kl_shelf_cache kl_shelf_cache;
 kl_shelf_cache *kl_shelf_cache_create(void);
 void kl_shelf_cache_close(kl_shelf_cache *cache);
-void kl_shelf_cache_mark_opened(kl_shelf_cache *cache, const kl_selection *book);
+void kl_shelf_cache_mark_opened(kl_shelf_cache *cache, const kl_selection *book, size_t new_count);
 
 /* Returns 1 with a book, 0 on exit, or -1 on a device error. */
 int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font, const char *menu_font,

@@ -9852,7 +9852,7 @@
  pub(super) fn chapter_plain_text(
 -    content: String, preserve_nbsp: bool, keep_markup: bool,
 -) -> (String, Option<String>) {
-+    content: String, preserve_nbsp: bool, keep_markup: bool, page: Option<&str>,
++    content: String, preserve_nbsp: bool, keep_markup: bool, page: Option<(&str, usize)>,
 +) -> crate::kindle_illustrations::ChapterPage {
 +    use crate::kindle_illustrations::{Pending, LABEL, MAX_PICTURES};
      if !content.contains('<') || !content.contains('>') {
@@ -9881,7 +9881,7 @@
                  continue;
              }
 +            if tag == "img" && images.len() < MAX_PICTURES {
-+                if let Some(mut image) = page.and_then(|url| Pending::from_tag(element, url)) {
++                if let Some(mut image) = page.filter(|&(_, room)| images.len() < room).and_then(|(url, _)| Pending::from_tag(element, url)) {
 +                    append(&mut text, &mut images, &output);
 +                    output.clear();
 +                    if !text.is_empty() { text.push('\n'); }
@@ -9928,20 +9928,21 @@
          chapter_url: &str,
      ) -> String {
 -        let (content, _) = self.content_page(source, body, base_url, chapter_url).unwrap_or_default();
-+        let (content, _, _) = self.content_page(source, body, base_url, chapter_url).unwrap_or_default();
++        let (content, _, _) = self.content_page(source, body, base_url, chapter_url, crate::kindle_illustrations::MAX_PICTURES).unwrap_or_default();
          self.finish_chapter(source, content, chapter_url, None).unwrap_or_default()
      }
 
-@@ -408,7 +408,7 @@
+@@ -408,7 +408,8 @@
          body: &str,
          base_url: &str,
          chapter_url: &str,
++        image_room: usize,
 -    ) -> anyhow::Result<(String, Option<String>)> {
 +    ) -> anyhow::Result<crate::kindle_illustrations::ChapterPage> {
          with_chapter_source(source, chapter_url, || {
              let rule = source.rule_content.clone().unwrap_or_default();
              let mut content_body = body.to_string();
-@@ -431,27 +431,27 @@
+@@ -431,27 +432,28 @@
              }
 
              let Some(rule) = rule.content.as_deref().filter(|rule| !rule.trim().is_empty()) else {
@@ -9949,16 +9950,17 @@
 +                return Ok((String::new(), None, Vec::new()));
              };
 -            self.extract_chapter_content(rule.trim(), content_body, base_url, false)
-+            self.extract_chapter_content(rule.trim(), content_body, base_url, false, source.book_source_type.unwrap_or(0) == 0)
++            self.extract_chapter_content(rule.trim(), content_body, base_url, false, if source.book_source_type.unwrap_or(0) == 0 { image_room } else { 0 })
          })
      }
 
      pub(crate) fn chapter_page_field(
          &self, source: &BookSource, rule: &str, body: &str, base_url: &str, chapter_url: &str,
++        image_room: usize,
 -    ) -> anyhow::Result<(String, Option<String>)> {
 -        with_chapter_source(source, chapter_url, || self.extract_chapter_content(rule, body.to_owned(), base_url, false))
 +    ) -> anyhow::Result<crate::kindle_illustrations::ChapterPage> {
-+        with_chapter_source(source, chapter_url, || self.extract_chapter_content(rule, body.to_owned(), base_url, false, source.book_source_type.unwrap_or(0) == 0))
++        with_chapter_source(source, chapter_url, || self.extract_chapter_content(rule, body.to_owned(), base_url, false, if source.book_source_type.unwrap_or(0) == 0 { image_room } else { 0 }))
      }
 
      pub(crate) fn chapter_title_field(
@@ -9966,18 +9968,18 @@
 -    ) -> anyhow::Result<(String, Option<String>)> {
 -        with_chapter_source(source, chapter_url, || self.extract_chapter_content(rule, body.to_owned(), base_url, true))
 +    ) -> anyhow::Result<crate::kindle_illustrations::ChapterPage> {
-+        with_chapter_source(source, chapter_url, || self.extract_chapter_content(rule, body.to_owned(), base_url, true, false))
++        with_chapter_source(source, chapter_url, || self.extract_chapter_content(rule, body.to_owned(), base_url, true, 0))
      }
 
      fn extract_chapter_content(
 -        &self, mut rule: &str, mut text: String, base_url: &str, preserve_image_options: bool,
 -    ) -> anyhow::Result<(String, Option<String>)> {
-+        &self, mut rule: &str, mut text: String, base_url: &str, preserve_image_options: bool, source_is_text: bool,
++        &self, mut rule: &str, mut text: String, base_url: &str, preserve_image_options: bool, image_room: usize,
 +    ) -> anyhow::Result<crate::kindle_illustrations::ChapterPage> {
          let mut preserve_nbsp = false;
          let mut used_selector = false;
          let mut ran_script = false;
-@@ -480,14 +480,15 @@
+@@ -480,14 +482,15 @@
              let (label, image) = chapter_title_parts(&text);
              if let Some((address, Some(options))) = image.map(split_url_options) {
                  if parse_url_options(options).is_ok() {
@@ -9992,7 +9994,7 @@
          }
          // Keep HTML available to subsequent stages. Convert it to reader paragraphs only once.
 -        Ok(html::chapter_plain_text(text, preserve_nbsp, used_selector && ran_script))
-+        let page = (!preserve_image_options && source_is_text).then_some(base_url);
++        let page = (image_room > 0).then_some((base_url, image_room));
 +        Ok(html::chapter_plain_text(text, preserve_nbsp, used_selector && ran_script, page))
      }
 
@@ -10033,7 +10035,8 @@
              }
 -            let (mut content, markup) = self.checked_page_js(source, || {
 +            let (mut content, markup, images) = self.checked_page_js(source, || {
-                 self.parser.content_page(source, &response.body, &response.url, &url)
+-                self.parser.content_page(source, &response.body, &response.url, &url)
++                self.parser.content_page(source, &response.body, &response.url, &url, crate::kindle_illustrations::MAX_PICTURES.saturating_sub(footnotes.images.len()))
              })?.map_err(AppError::Internal)?;
              let links = self.checked_page_js(source, || {
 @@ -1178,7 +1181,7 @@
@@ -10060,7 +10063,8 @@
          if let (Some(rule), Some(response)) = (supplemental_rule, first_page.as_ref()) {
 -            let (mut text, markup) = self.checked_page_js(source, || {
 +            let (mut text, markup, images) = self.checked_page_js(source, || {
-                 self.parser.chapter_page_field(source, rule, &response.body, &response.url, chapter_url)
+-                self.parser.chapter_page_field(source, rule, &response.body, &response.url, chapter_url)
++                self.parser.chapter_page_field(source, rule, &response.body, &response.url, chapter_url, crate::kindle_illustrations::MAX_PICTURES.saturating_sub(footnotes.images.len()))
              })?.map_err(AppError::Internal)?;
              if looks_like_utf8_latin1_mojibake(&text) {
                  text = repair_utf8_latin1_mojibake(&text);
@@ -10131,7 +10135,7 @@
      let mut next = metadata.clone();
      let missing_art = next.title_image.as_mut().filter(|art| art.base64.is_none());
 -    let old = if old_fingerprint.is_some() || missing_art.is_some() {
-+    let missing_image = next.images.iter().any(|im| im.base64.is_none());
++    let missing_image = crate::kindle_illustrations::has_gaps(&next.images);
 +    let old = if old_fingerprint.is_some() || missing_art.is_some() || missing_image {
          let committed = old_fingerprint.unwrap_or(fingerprint);
          read_chapter_metadata_revisions(&path).await.into_iter().find(|entry| entry.fingerprint == committed)
@@ -10157,16 +10161,13 @@
      pub title_image_base64: Option<String>,
      pub title_image_options: Option<Value>,
      pub title_image_action: Option<String>,
-@@ -2265,7 +2267,12 @@
+@@ -2265,7 +2267,9 @@
                  (Some(data), options)
              })
              .unwrap_or_default();
 -        KindleChapter { body, footnotes, title: metadata.title, title_image_base64, title_image_options, title_image_action }
 +        let image_edits = crate::kindle_illustrations::anchor_edits(&body, &metadata.images);
-+        let images = metadata.images.into_iter().take(crate::kindle_illustrations::MAX_PICTURES)
-+            .filter_map(|im| Some(serde_json::json!({
-+                "start":im.span.start, "end":im.span.end, "base64":im.base64?
-+            }))).collect();
++        let images = crate::kindle_illustrations::chapter_images(&metadata.images);
 +        KindleChapter { body, footnotes, images, image_edits, title: metadata.title, title_image_base64, title_image_options, title_image_action }
      }
 
@@ -10330,3 +10331,705 @@
      }
 
      pub async fn kindle_has_work_cache(&self, file_name: &str, book_url: &str) -> bool {
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -33,6 +33,9 @@
+
+ #[path = "kindle_catalog_update.rs"]
+ pub(crate) mod catalog_update;
++#[path = "kindle_chapter_boundaries.rs"]
++pub(crate) mod chapter_boundaries;
++use chapter_boundaries::{Boundaries, Catalog};
+
+ /// State for background chapter fetching
+ #[derive(Clone, serde::Serialize, serde::Deserialize)]
+@@ -985,6 +988,13 @@
+         next_chapter: Option<&str>,
+         refresh: bool,
+     ) -> Result<String, AppError> {
++        self.get_content_with_catalog(user_ns, book_url, source, chapter_url, next_chapter, refresh, Catalog::Unknown).await
++    }
++
++    pub(crate) async fn get_content_with_catalog(
++        &self, user_ns: &str, book_url: &str, source: &BookSource, chapter_url: &str,
++        next_chapter: Option<&str>, refresh: bool, catalog: Catalog<'_>,
++    ) -> Result<String, AppError> {
+         let book_key = md5_hex(book_url);
+         let path = self.cache.chapter_path(user_ns, &book_key, chapter_url);
+         tracing::debug!(
+@@ -997,7 +1007,7 @@
+                 return Ok(content);
+             }
+         }
+-        let (body, metadata) = self.fetch_chapter(user_ns, source, chapter_url, next_chapter).await?;
++        let (body, metadata) = self.fetch_chapter(user_ns, source, chapter_url, next_chapter, catalog).await?;
+         if !body.is_empty() {
+             write_versioned_cache(&self.storage_dir, &path, &body, source, Some(&metadata)).await
+                 .map_err(|err| AppError::Internal(err.into()))?;
+@@ -1121,8 +1131,9 @@
+
+     pub(crate) async fn fetch_chapter(
+         &self, user_ns: &str, source: &BookSource, chapter_url: &str, next_chapter: Option<&str>,
++        catalog: Catalog<'_>,
+     ) -> Result<(String, ChapterMetadata), AppError> {
+-        let (body, mut metadata) = self.parse_chapter(user_ns, source, chapter_url, next_chapter, true).await?;
++        let (body, mut metadata) = self.parse_chapter(user_ns, source, chapter_url, next_chapter, true, catalog).await?;
+         let requests = std::mem::take(&mut metadata.notes.images);
+         metadata.images = self.fetch_illustrations(user_ns, source, &body, requests).await;
+         Ok((body, metadata))
+@@ -1130,6 +1141,7 @@
+
+     pub(crate) async fn repair_illustrations(
+         &self, user_ns: &str, book_key: &str, source: &BookSource, chapter_url: &str, next: Option<&str>,
++        catalog: Catalog<'_>,
+     ) -> Result<&'static str, AppError> {
+         use crate::kindle_illustrations::{missing, repair_requests};
+         let path = self.cache.chapter_path(user_ns, &md5_hex(book_key), chapter_url);
+@@ -1138,7 +1150,7 @@
+         let Some(meta) = read_chapter_metadata(&path, &text).await else { return Ok("changed"); };
+         if missing(&text, &meta.images) == 0 { return Ok("ready"); }
+
+-        let (body, parsed) = self.parse_chapter(user_ns, source, chapter_url, next, false).await?;
++        let (body, parsed) = self.parse_chapter(user_ns, source, chapter_url, next, false, catalog).await?;
+         if body != text { return Ok("changed"); }
+         let Some(requests) = repair_requests(&text, &meta.images, parsed.notes.images)
+             else { return Ok("changed"); };
+@@ -1150,7 +1162,7 @@
+
+     async fn parse_chapter(
+         &self, user_ns: &str, source: &BookSource, chapter_url: &str, next_chapter: Option<&str>,
+-        include_title: bool,
++        include_title: bool, catalog: Catalog<'_>,
+     ) -> Result<(String, ChapterMetadata), AppError> {
+         let rule = source.rule_content.as_ref();
+         if let Some(rule) = rule {
+@@ -1167,23 +1179,37 @@
+         let mut all_content = String::new();
+         let mut footnotes = Footnotes::default();
+         let mut pages = PageQueue::new(chapter_url, 64);
++        let mut boundaries = Boundaries::default();
+         let mut redirected_chapter = None;
+-        while let Some(url) = pages.next()? {
++        let mut accepted = 0;
++        let mut deferred = None;
++        loop {
++            // A page list may shrink to a single continuation after redirects.
++            // Resume that page's chain only when all other candidates were skipped.
++            let Some(url) = pages.next()? else {
++                let Some(links) = deferred.take() else { break };
++                pages.follow_chain = true;
++                pages.follow(links);
++                continue;
++            };
+             let response = self
+                 .fetch_source_url(user_ns, source, &url, &source.book_source_url)
+                 .await?;
+             if !pages.accept_redirect(&url, &response.url) {
+                 continue;
+             }
+-            if pages.fetched > 1 &&
+-                next_chapter.is_some_and(|next| {
+-                    redirected_page_key(&url, &response.url) == page_key(next)
+-                        || (split_url_options(next).1.is_none()
+-                            && page_address(&url) != page_address(&response.url)
+-                            && page_address(&response.url) == page_address(next))
+-                })
+-            {
+-                continue;
++            if pages.fetched > 1 {
++                let landed = redirected_page_key(&url, &response.url);
++                let address = page_address(&response.url);
++                let moved = page_address(&url) != address;
++                if boundaries.contains(&landed) || (moved && boundaries.contains(address))
++                    || next_chapter.is_some_and(|next| {
++                        landed == page_key(next)
++                            || (moved && split_url_options(next).1.is_none() && address == page_address(next))
++                    })
++                {
++                    continue;
++                }
+             }
+             let (mut content, markup, images) = self.checked_page_js(source, || {
+                 self.parser.content_page(source, &response.body, &response.url, &url, crate::kindle_illustrations::MAX_PICTURES.saturating_sub(footnotes.images.len()))
+@@ -1202,7 +1228,7 @@
+             {
+                 redirected_chapter = Some(response.url.clone());
+             }
+-            let links = links.into_iter()
++            let mut links = links.into_iter()
+                 .filter(|link| match next_chapter {
+                     Some(next) => page_key(link) != page_key(next),
+                     None => should_follow_content_page(chapter_url, &response.url, link)
+@@ -1211,6 +1237,10 @@
+                         }),
+                 })
+                 .collect::<Vec<_>>();
++            if pages.fetched == 1 && !links.is_empty() {
++                boundaries = Boundaries::load(self, user_ns, &catalog, chapter_url).await;
++            }
++            links.retain(|link| !boundaries.contains(&page_key(link)));
+             if !crate::kindle_illustrations::has_prose(&content, &images) {
+                 if pages.fetched != 1 || !links.is_empty() {
+                     return Err(AppError::BadRequest("empty chapter content page".into()));
+@@ -1226,7 +1256,12 @@
+             if pages.fetched == 1 && (supplemental_rule.is_some() || title_rule.is_some()) {
+                 first_page = Some(response);
+             }
+-            pages.follow(links);
++            accepted += 1;
++            if pages.follow_chain {
++                pages.follow(links);
++            } else {
++                deferred = (accepted == 2).then_some(links);
++            }
+         }
+
+         if let (Some(rule), Some(response)) = (supplemental_rule, first_page.as_ref()) {
+--- a/crates/reader-core/src/facade.rs
++++ b/crates/reader-core/src/facade.rs
+@@ -1,4 +1,5 @@
+ use crate::app_state::ReaderCoreOptions;
++use crate::service::book_service::chapter_boundaries::Catalog as PageCatalog;
+ use crate::crawler::http_client::{HttpClient, HttpClientConfig};
+ use crate::crawler::url_analyzer::declares_webview;
+ use crate::dto::{
+@@ -1484,11 +1485,11 @@
+     }
+
+     pub async fn kindle_live_chapter(
+-        &self, file_name: &str, chapter_url: &str, next_chapter: Option<&str>,
++        &self, file_name: &str, chapter_url: &str, next_chapter: Option<&str>, chapters: &[ChapterItem],
+     ) -> Result<String, ReaderCoreError> {
+         let source = self.require_legado_source(file_name, None).await?;
+         let (body, _) = self.book_service
+-            .fetch_chapter(USER_NS, &source, chapter_url, next_chapter).await?;
++            .fetch_chapter(USER_NS, &source, chapter_url, next_chapter, PageCatalog::Live(chapters)).await?;
+         Ok(body)
+     }
+
+@@ -2166,11 +2167,11 @@
+     }
+
+     pub async fn kindle_repair_illustrations(
+-        &self, file_name: &str, url: &str, scope: KindleCacheScope<'_>, next: Option<&str>,
++        &self, file_name: &str, url: &str, scope: KindleCacheScope<'_>, next: Option<&str>, chapters: &[ChapterItem],
+     ) -> Result<&'static str, ReaderCoreError> {
+         let source = self.require_legado_source(file_name, None).await?;
+         let group = self.kindle_chapter_read_key(file_name, url, scope).await;
+-        Ok(self.book_service.repair_illustrations(USER_NS, &group, &source, url, next).await?)
++        Ok(self.book_service.repair_illustrations(USER_NS, &group, &source, url, next, PageCatalog::Live(chapters)).await?)
+     }
+
+     pub async fn kindle_has_work_cache(&self, file_name: &str, book_url: &str) -> bool {
+@@ -2298,7 +2299,7 @@
+
+     pub async fn kindle_chapter_content(
+         &self, file_name: &str, chapter_url: &str, next_chapter: Option<&str>,
+-        refresh: bool, scope: KindleCacheScope<'_>,
++        refresh: bool, scope: KindleCacheScope<'_>, toc_url: Option<&str>,
+     ) -> Result<KindleChapter, ReaderCoreError> {
+         let source = self.require_legado_source(file_name, None).await?;
+         let primary = content_cache_book_key(file_name, chapter_url, scope.book_url);
+@@ -2310,8 +2311,11 @@
+                 }
+             }
+         }
+-        let body = self.book_service.get_content_with_next_chapter(
+-            USER_NS, &primary, &source, chapter_url, next_chapter, refresh,
++        let catalog = toc_url.filter(|url| !url.is_empty()).map_or(PageCatalog::Unknown, |toc| {
++            PageCatalog::Cached(kindle_toc_cache_key(file_name, toc, scope.book_url))
++        });
++        let body = self.book_service.get_content_with_catalog(
++            USER_NS, &primary, &source, chapter_url, next_chapter, refresh, catalog,
+         ).await?;
+         Ok(self.kindle_chapter_result(&primary, chapter_url, body).await)
+     }
+--- a/crates/reader-core/src/facade.rs
++++ b/crates/reader-core/src/facade.rs
+@@ -237,6 +237,7 @@
+     pub footnotes: Option<Value>,
+     pub title: Option<String>,
+     pub images: Vec<Value>,
++    pub image_count: usize,
+     pub image_edits: Vec<Value>,
+     pub title_image_base64: Option<String>,
+     pub title_image_options: Option<Value>,
+@@ -2269,6 +2270,8 @@
+     async fn kindle_chapter_result(&self, key: &str, chapter_url: &str, body: String) -> KindleChapter {
+         let metadata = self.book_service.kindle_chapter_metadata(USER_NS, key, chapter_url, &body).await;
+         let footnotes = if metadata.notes.is_empty() { None } else { serde_json::to_value(metadata.notes).ok() };
++        let image_count = metadata.images.len().min(crate::kindle_illustrations::MAX_PICTURES)
++            + usize::from(metadata.title_image.is_some());
+         let title_image_action = metadata.title_image.as_ref().and_then(|art| art.action_token());
+         let (title_image_base64, title_image_options) = metadata.title_image
+             .and_then(|art| art.base64.map(|data| (data, art.options)))
+@@ -2279,7 +2282,7 @@
+             .unwrap_or_default();
+         let image_edits = crate::kindle_illustrations::anchor_edits(&body, &metadata.images);
+         let images = crate::kindle_illustrations::chapter_images(&metadata.images);
+-        KindleChapter { body, footnotes, images, image_edits, title: metadata.title, title_image_base64, title_image_options, title_image_action }
++        KindleChapter { body, footnotes, images, image_count, image_edits, title: metadata.title, title_image_base64, title_image_options, title_image_action }
+     }
+
+     pub async fn kindle_chapter_title_photo(
+--- a/crates/reader-core/src/storage/cache/file_cache.rs
++++ b/crates/reader-core/src/storage/cache/file_cache.rs
+@@ -290,8 +290,8 @@
+     }
+ }
+
+-// None means unreadable. Opening a plain chapter or scanning a download
+-// window costs no additional file lookups.
++// None means unreadable. Only book details inspect artwork. Title images
++// have no marker in the plain text, so check the sidecar even without one.
+ pub(crate) async fn offline_body(root: &Path, path: &Path, inspect_art: bool) -> Option<usize> {
+     let limit = Some(MAX_CHAPTER_BYTES);
+     let text = match read_pair(path, limit) {
+@@ -299,9 +299,9 @@
+         Ok((_, false)) => retry_cache_read(root, path, limit).await.ok()??,
+         _ => return None,
+     };
+-    if inspect_art && text.contains(crate::kindle_illustrations::LABEL) {
++    if inspect_art {
+         if let Some(meta) = read_chapter_metadata(path, &text).await {
+-            return Some(crate::kindle_illustrations::missing(&text, &meta.images));
++            return Some(meta.missing_images(&text));
+         }
+     }
+     Some(0)
+@@ -330,6 +330,21 @@
+     pub title_image: Option<ChapterTitleImage>,
+ }
+
++impl ChapterMetadata {
++    pub(crate) fn missing_title(&self) -> bool {
++        self.title_image.as_ref().is_some_and(|art| art.payload.base64.is_none())
++    }
++
++    pub(crate) fn missing_images(&self, body: &str) -> usize {
++        crate::kindle_illustrations::missing(body, &self.images) + usize::from(self.missing_title())
++    }
++
++    pub(crate) fn same_heading(&self, other: &Self) -> bool {
++        self.title == other.title &&
++            self.title_image.as_ref().map(|art| &art.key) == other.title_image.as_ref().map(|art| &art.key)
++    }
++}
++
+ pub(crate) const MAX_CHAPTER_TITLE_IMAGE_BYTES: usize = 256 * 1024;
+ pub(crate) const MAX_TITLE_IMAGE_OPTIONS: usize = 8 * 1024;
+ pub(crate) const MAX_TITLE_IMAGE_URL: usize = 4096;
+@@ -337,8 +352,11 @@
+ #[derive(Clone, Deserialize, Serialize)]
+ pub(crate) struct ChapterTitleImage {
+     pub key: String,
+-    #[serde(default, skip_serializing_if = "Option::is_none")]
+-    pub base64: Option<String>,
++    #[serde(flatten, deserialize_with = "crate::kindle_illustrations::Payload::read")]
++    pub payload: crate::kindle_illustrations::Payload,
++    // Transient (address, referring page). Never persist a pending request.
++    #[serde(skip)]
++    pub request: Option<(String, String)>,
+     #[serde(default, skip_serializing_if = "ChapterTitleImageOptions::is_default")]
+     pub options: ChapterTitleImageOptions,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -355,7 +373,7 @@
+ impl ChapterTitleImage {
+     pub fn action_token(&self) -> Option<String> {
+         let action = self.action.as_ref()?;
+-        self.base64.as_ref()?;
++        self.payload.base64.as_ref()?;
+         Some(md5_hex(&format!("{}:{}", self.key, action.options)))
+     }
+ }
+@@ -408,10 +426,9 @@
+ // placements again and merge only into still-empty slots of the current
+ // revision. Preserve the old revision as well as notes, title and title art.
+ pub(crate) async fn fill_chapter_images(
+-    root: &Path, path: &Path, text: &str, expected: &[crate::kindle_illustrations::Illustration],
+-    fetched: &[crate::kindle_illustrations::Illustration],
++    root: &Path, path: &Path, text: &str, expected: &ChapterMetadata, fetched: ChapterMetadata,
+ ) -> io::Result<&'static str> {
+-    use crate::kindle_illustrations::{missing, restore_illustrations, same_layout};
++    use crate::kindle_illustrations::{restore_illustrations, same_layout};
+     let _guard = cache_lock(root).await?;
+     if !matches!(read_pair_async(path, Some(MAX_CHAPTER_BYTES)).await?, (Some(body), true) if body == text) {
+         return Ok("changed");
+@@ -422,12 +439,20 @@
+     let Some(revision) = revisions.iter_mut().find(|r| r.fingerprint == fingerprint) else {
+         return Ok("changed");
+     };
+-    let images = &mut revision.metadata.images;
+-    if !same_layout(images, expected) { return Ok("changed"); }
+-    let before = missing(text, images);
++    let current = &mut revision.metadata;
++    if !same_layout(&current.images, &expected.images) || !current.same_heading(expected) {
++        return Ok("changed");
++    }
++    let before = current.missing_images(text);
+     if before == 0 { return Ok("ready"); }
+-    restore_illustrations(images, fetched);
+-    let after = missing(text, images);
++    if let (Some(title), Some(new)) = (&mut current.title_image, fetched.title_image) {
++        // Keep the local layout and click action, even when the site changed them.
++        if title.payload.base64.is_none() && title.key == new.key {
++            title.payload = new.payload;
++        }
++    }
++    restore_illustrations(&mut current.images, &fetched.images);
++    let after = current.missing_images(text);
+     if after == before { return Ok("unavailable"); }
+     write_atomic(&sidecar, &serde_json::to_vec(&revisions)?).await?;
+     Ok(if after == 0 { "repaired" } else { "partial" })
+@@ -443,7 +468,7 @@
+         return Ok(());
+     }
+     let mut next = metadata.clone();
+-    let missing_art = next.title_image.as_mut().filter(|art| art.base64.is_none());
++    let missing_art = next.title_image.as_mut().filter(|art| art.payload.base64.is_none());
+     let missing_image = crate::kindle_illustrations::has_gaps(&next.images);
+     let old = if old_fingerprint.is_some() || missing_art.is_some() || missing_image {
+         let committed = old_fingerprint.unwrap_or(fingerprint);
+@@ -453,7 +478,7 @@
+         if let Some(saved) = old.as_ref().and_then(|entry| entry.metadata.title_image.as_ref())
+             .filter(|saved| saved.key == art.key)
+         {
+-            art.base64.clone_from(&saved.base64);
++            art.payload.clone_from(&saved.payload);
+         }
+     }
+     if let Some(previous) = &old {
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -1084,7 +1084,7 @@
+         let Some(action) = art.action else { return Ok(None); };
+         let mut address = action.address;
+         if address.starts_with("data:image/") {
+-            let Some(data) = art.base64 else { return Ok(None); };
++            let Some(data) = art.payload.base64 else { return Ok(None); };
+             address.push_str(&data);
+         }
+         let reading_url = split_url_options(chapter_url).0.to_owned();
+@@ -1135,7 +1135,7 @@
+     ) -> Result<(String, ChapterMetadata), AppError> {
+         let (body, mut metadata) = self.parse_chapter(user_ns, source, chapter_url, next_chapter, true, catalog).await?;
+         let requests = std::mem::take(&mut metadata.notes.images);
+-        metadata.images = self.fetch_illustrations(user_ns, source, &body, requests).await;
++        self.fetch_illustrations(user_ns, source, &body, requests, &mut metadata, None).await;
+         Ok((body, metadata))
+     }
+
+@@ -1143,20 +1143,22 @@
+         &self, user_ns: &str, book_key: &str, source: &BookSource, chapter_url: &str, next: Option<&str>,
+         catalog: Catalog<'_>,
+     ) -> Result<&'static str, AppError> {
+-        use crate::kindle_illustrations::{missing, repair_requests};
++        use crate::kindle_illustrations::repair_requests;
+         let path = self.cache.chapter_path(user_ns, &md5_hex(book_key), chapter_url);
+         let Ok(Some(text)) = read_verified_cache(&self.storage_dir, &path, Some(MAX_CHAPTER_BYTES)).await
+             else { return Ok("changed"); };
+         let Some(meta) = read_chapter_metadata(&path, &text).await else { return Ok("changed"); };
+-        if missing(&text, &meta.images) == 0 { return Ok("ready"); }
+-
+-        let (body, parsed) = self.parse_chapter(user_ns, source, chapter_url, next, false, catalog).await?;
+-        if body != text { return Ok("changed"); }
+-        let Some(requests) = repair_requests(&text, &meta.images, parsed.notes.images)
++        if meta.missing_images(&text) == 0 { return Ok("ready"); }
++
++        let title = meta.missing_title();
++        let (body, mut parsed) = self.parse_chapter(user_ns, source, chapter_url, next, title, catalog).await?;
++        if body != text || (title && !meta.same_heading(&parsed)) { return Ok("changed"); }
++        let pending = std::mem::take(&mut parsed.notes.images);
++        let Some(requests) = repair_requests(&text, &meta.images, pending)
+             else { return Ok("changed"); };
+-        let images = self.fetch_illustrations(user_ns, source, &text, requests).await;
++        self.fetch_illustrations(user_ns, source, &text, requests, &mut parsed, Some(&meta)).await;
+         crate::storage::cache::file_cache::fill_chapter_images(
+-            &self.storage_dir, &path, &text, &meta.images, &images,
++            &self.storage_dir, &path, &text, &meta, parsed,
+         ).await.map_err(|err| AppError::Internal(err.into()))
+     }
+
+@@ -1305,7 +1307,8 @@
+                         let options = chapter_title_image_options(raw_options);
+                         metadata.title_image = Some(ChapterTitleImage {
+                             key: md5_hex(address),
+-                            base64: self.fetch_chapter_title_image(user_ns, source, address, &response.url).await,
++                            payload: Default::default(),
++                            request: Some((address.to_owned(), response.url)),
+                             options,
+                             action: chapter_title_image_action(address, raw_options),
+                         });
+--- a/crates/reader-core/src/facade.rs
++++ b/crates/reader-core/src/facade.rs
+@@ -2274,7 +2274,7 @@
+             + usize::from(metadata.title_image.is_some());
+         let title_image_action = metadata.title_image.as_ref().and_then(|art| art.action_token());
+         let (title_image_base64, title_image_options) = metadata.title_image
+-            .and_then(|art| art.base64.map(|data| (data, art.options)))
++            .and_then(|art| art.payload.base64.map(|data| (data, art.options)))
+             .map(|(data, options)| {
+                 let options = (!options.is_default()).then(|| serde_json::to_value(options).ok()).flatten();
+                 (Some(data), options)
+--- a/crates/reader-core/src/storage/cache/file_cache.rs
++++ b/crates/reader-core/src/storage/cache/file_cache.rs
+@@ -234,36 +234,56 @@
+     }).await.map_err(io::Error::other)?
+ }
+
+-async fn read_revisions(path: &Path) -> Vec<CacheRevision> {
+-    let path = path.to_owned();
+-    tokio::task::spawn_blocking(move || read_revision_file(&path)).await.unwrap_or_default()
++// Only a missing record denotes pre-versioning data. Never promote an
++// unverified body to a valid legacy revision during a failed repair.
++enum Revisions {
++    Legacy,
++    Damaged,
++    Saved(Vec<CacheRevision>),
+ }
+
+-fn read_revision_file(path: &Path) -> Vec<CacheRevision> {
+-    use std::io::Read;
+-    let Ok(file) = File::open(path) else { return Vec::new() };
+-    let mut data = Vec::new();
+-    if file.take(1025).read_to_end(&mut data).is_err() || data.len() > 1024 {
+-        return Vec::new();
++impl Revisions {
++    fn matching(self, fingerprint: &str) -> Option<CacheRevision> {
++        match self {
++            Self::Saved(rows) => rows.into_iter().find(|r| r.content_fingerprint == fingerprint),
++            _ => None,
++        }
+     }
+-    serde_json::from_slice(&data).unwrap_or_default()
+ }
+
+-fn matches_cache_revision(sidecar: &Path, text: Option<&str>) -> bool {
+-    let revisions = read_revision_file(sidecar);
+-    if revisions.is_empty() {
+-        return true;
++async fn read_revisions(path: &Path) -> io::Result<Revisions> {
++    let path = path.to_owned();
++    tokio::task::spawn_blocking(move || read_revision_file(&path)).await.map_err(io::Error::other)?
++}
++
++fn read_revision_file(path: &Path) -> io::Result<Revisions> {
++    use std::io::Read;
++    let file = match File::open(path) {
++        Ok(file) => file,
++        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Revisions::Legacy),
++        Err(err) => return Err(err),
++    };
++    let mut data = Vec::new();
++    file.take(1025).read_to_end(&mut data)?;
++    if data.len() <= 1024 {
++        if let Ok(rows) = serde_json::from_slice::<Vec<CacheRevision>>(&data) {
++            if !rows.is_empty() {
++                return Ok(Revisions::Saved(rows));
++            }
++        }
+     }
+-    text.map(md5_hex).is_some_and(|fingerprint| {
+-        revisions.iter().any(|row| row.content_fingerprint == fingerprint)
+-    })
++    Ok(Revisions::Damaged)
+ }
+
+ // Read the text and its revision together. An offline catalogue scan runs in
+ // a dedicated worker and must not schedule a separate I/O task for each file.
+ fn read_pair(path: &Path, limit: Option<usize>) -> io::Result<(Option<String>, bool)> {
+     let text = read_text_file(path, limit)?;
+-    let matches = matches_cache_revision(&path.with_extension("provenance"), text.as_deref());
++    let matches = match read_revision_file(&path.with_extension("provenance"))? {
++        Revisions::Legacy => true,
++        Revisions::Damaged => false,
++        saved => text.as_deref().is_some_and(|body| saved.matching(&md5_hex(body)).is_some()),
++    };
+     Ok((text, matches))
+ }
+
+@@ -510,8 +530,8 @@
+     let old = read_cached_text(path, max_bytes).await.ok().flatten();
+     let unchanged = old.as_deref() == Some(content);
+     let old_fingerprint = old.as_deref().filter(|_| !unchanged).map(md5_hex);
+-    let previous = read_revisions(&sidecar).await;
+-    let has_record = !previous.is_empty();
++    let previous = read_revisions(&sidecar).await?;
++    let has_record = !matches!(previous, Revisions::Legacy);
+     if let Some(old) = old_fingerprint.as_deref() {
+         if !has_record {
+             // Protect the legacy data while publishing its first recorded revision.
+@@ -521,7 +541,7 @@
+                 rule_version: None,
+             });
+         } else {
+-            revisions.extend(previous.into_iter().find(|row| row.content_fingerprint == old));
++            revisions.extend(previous.matching(old));
+         }
+     }
+     // Keep both data versions under the cache lock. A failed body write still
+@@ -558,17 +578,18 @@
+         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+         Err(err) => return Err(err),
+     };
+-    let revision = match &content {
+-        Some(hash) => read_revisions(&path.with_extension("provenance")).await
+-            .into_iter().find(|row| &row.content_fingerprint == hash && !row.rule_fingerprint.is_empty()),
+-        None => None,
++    let (state, revision) = match &content {
++        None => ("missing", None),
++        Some(hash) => match read_revisions(&path.with_extension("provenance")).await? {
++            Revisions::Legacy => ("unknown", None),
++            records => match records.matching(hash) {
++                None => ("damaged", None),
++                Some(row) if row.rule_fingerprint.is_empty() => ("unknown", None),
++                Some(row) if row.rule_fingerprint == current => ("current", Some(row)),
++                Some(row) => ("previous", Some(row)),
++            },
++        },
+     };
+-    let state = match (&content, &revision) {
+-        (None, _) => "missing",
+-        (Some(_), None) => "unknown",
+-        (_, Some(row)) if row.rule_fingerprint == current => "current",
+-        _ => "previous",
+-    };
+     Ok(json!({
+         "state": state,
+         "contentFingerprint": content,
+--- a/crates/reader-core/src/crawler/fetcher.rs
++++ b/crates/reader-core/src/crawler/fetcher.rs
+@@ -18,6 +18,34 @@
+ #[derive(Debug, thiserror::Error)]
+ #[error("HTTP response body exceeds the source limit (status {0})")]
+ pub struct SourceHttpBodyTooLarge(pub u16);
++
++#[derive(Debug, Clone, Copy, thiserror::Error)]
++#[error("incomplete HTTP response for a book page")]
++pub struct SourceHttpIncomplete;
++
++// For a whole-page request an unsolicited byte range must cover the entire
++// representation. Validate bytes before charset conversion or hex encoding:
++// a prefix can still be well-formed HTML with a perfectly usable first row.
++pub(crate) fn check_whole_page(
++    status: u16, headers: &reqwest::header::HeaderMap, length: usize,
++) -> Result<(), SourceHttpIncomplete> {
++    use reqwest::header::CONTENT_RANGE;
++    if status != 206 && !(status == 200 && headers.contains_key(CONTENT_RANGE)) {
++        return Ok(());
++    }
++    let mut fields = headers.get_all(CONTENT_RANGE).iter();
++    let value = fields.next().and_then(|v| v.to_str().ok()).ok_or(SourceHttpIncomplete)?;
++    let (unit, range) = value.trim().split_once(' ').ok_or(SourceHttpIncomplete)?;
++    let (span, total) = range.trim_start().split_once('/').ok_or(SourceHttpIncomplete)?;
++    let (first, last) = span.split_once('-').ok_or(SourceHttpIncomplete)?;
++    if fields.next().is_some() || !unit.eq_ignore_ascii_case("bytes") || length == 0
++        || first.parse::<usize>() != Ok(0) || last.parse::<usize>() != Ok(length - 1)
++        || total.parse::<usize>() != Ok(length)
++    {
++        return Err(SourceHttpIncomplete);
++    }
++    Ok(())
++}
+
+ #[derive(Debug, Clone, Copy, thiserror::Error)]
+ #[error("HTTP 429 while loading a book page")]
+@@ -328,6 +356,9 @@
+                     }
+                     bytes.extend_from_slice(&chunk);
+                 }
++                if !req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("range")) {
++                    check_whole_page(status, res.headers(), bytes.len())?;
++                }
+                 let mut body = if req
+                     .response_type
+                     .as_deref()
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -431,7 +431,8 @@
+ const HTTP_POOL_SIZE: usize = 4;
+
+ type HttpWork = (
+-    reqwest::blocking::RequestBuilder,
++    reqwest::blocking::Client,
++    reqwest::blocking::Request,
+     Option<PathBuf>,
+     BodyFormat,
+     std::sync::mpsc::Sender<anyhow::Result<Reply>>,
+@@ -445,13 +446,15 @@
+         std::thread::Builder::new()
+             .name(format!("js_http_pool_{i}"))
+             .spawn(move || {
+-                while let Ok((req, backoff, format, reply)) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
++                while let Ok((client, req, backoff, format, reply)) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
+                     let result = (|| -> anyhow::Result<Reply> {
+                         if let Some(limit) = backoff.as_deref().and_then(read_source_backoff) {
+                             return Err(limit.into());
+                         }
+                         let started = Instant::now();
+-                        let mut response = req.send()?;
++                        let whole = req.method() != reqwest::Method::HEAD
++                            && !req.headers().contains_key(reqwest::header::RANGE);
++                        let mut response = client.execute(req)?;
+                         if let Some(path) = backoff.as_deref().filter(|_| response.status().as_u16() == 429) {
+                             let limit = SourceHttpRateLimited::from_headers(response.headers());
+                             limit.store(path);
+@@ -467,6 +470,9 @@
+                         if bytes.len() > JS_HTTP_BODY_LIMIT {
+                             return Err(crate::crawler::fetcher::SourceHttpBodyTooLarge(code).into());
+                         }
++                        if whole {
++                            crate::crawler::fetcher::check_whole_page(code, &headers, bytes.len())?;
++                        }
+                         let body = format.decode(&bytes, content_type.as_deref());
+                         Ok(Reply { body, url, code, headers, elapsed_ms: started.elapsed().as_millis() as u64 })
+                     })();
+@@ -483,13 +489,14 @@
+ /// Sends the request to the pool via channel and blocks the calling thread on a
+ /// oneshot reply. The blocking HTTP client only runs on the dedicated pool.
+ fn send_response_blocking_pool(
+-    target: reqwest::blocking::RequestBuilder,
++    client: reqwest::blocking::Client,
++    target: reqwest::blocking::Request,
+     backoff: Option<PathBuf>,
+     format: BodyFormat,
+ ) -> anyhow::Result<Reply> {
+     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+     HTTP_WORK_TX
+-        .send((target, backoff, format, reply_tx))
++        .send((client, target, backoff, format, reply_tx))
+         .map_err(|_| anyhow::anyhow!("js HTTP pool shut down"))?;
+     reply_rx
+         .recv()
+@@ -554,8 +561,7 @@
+     if let Some(spec) = page {
+         script_login::apply_defaults(&mut request, spec)?;
+     }
+-    let req = reqwest::blocking::RequestBuilder::from_parts(client, request);
+-    let result = send_response_blocking_pool(req, path, format);
++    let result = send_response_blocking_pool(client, request, path, format);
+     if let Some(limit) = result.as_ref().err()
+         .and_then(|error| error.downcast_ref::<SourceHttpRateLimited>())
+     {
+@@ -577,6 +583,8 @@
+                 scope.failure.get_or_insert_with(|| {
+                     if let Some(size) = error.downcast_ref::<crate::crawler::fetcher::SourceHttpBodyTooLarge>() {
+                         crate::crawler::fetcher::SourceHttpBodyTooLarge(size.0).into()
++                    } else if error.is::<crate::crawler::fetcher::SourceHttpIncomplete>() {
++                        crate::crawler::fetcher::SourceHttpIncomplete.into()
+                     } else {
+                         crate::service::book_service::BookScriptNetworkError.into()
+                     }
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -321,7 +321,9 @@
+         url_rule: &str,
+         base_url: &str,
+     ) -> Result<RequestSpec, AppError> {
+-        let mut spec = self.checked_js(source, || analyze_url(url_rule, "", 1, base_url, source))??;
++        // URL and header scripts can themselves load page data. Do not
++        // follow a temporary fallback URL after a failed transport.
++        let mut spec = self.checked_page_js(source, || analyze_url(url_rule, "", 1, base_url, source))??;
+         self.apply_source_cookie(user_ns, source, &mut spec.headers)
+             .await;
+         Ok(spec)

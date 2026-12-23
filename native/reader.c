@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "book.h"
+#include "chapter_images.h"
 #include "epub.h"
 #include "fixed_pages.h"
 #include "reader_chrome.h"
@@ -88,6 +89,18 @@ typedef struct {
     time_t retry_at;
     const char *notice;
 } whole_pagination;
+
+typedef struct {
+    kl_worker worker;
+    size_t checked, count, pending, previous_page;
+    uint64_t deadline, redraw_after;
+    int active, failed;
+} cached_directory;
+
+static void close_cached_directory(cached_directory *cache) {
+    kl_worker_close(&cache->worker);
+    *cache = (cached_directory){0};
+}
 #endif
 
 typedef struct {
@@ -111,10 +124,12 @@ typedef struct {
     kl_worker worker;
     size_t current;
     size_t requested;
+    kl_content_mode read_mode;
     int direction;
     const kl_toc_entry *requested_entry;
     int request_failed;
     int position_unsaved;
+    int hold_position;
     int prefetch_attempted;
     worker_job job;
     size_t cache_index;
@@ -123,12 +138,16 @@ typedef struct {
     int download_running;
     const char *download_problem;
     const char *toc_notice;
+    int only_new;
     time_t source_retry_at;
+    size_t source_retry_target;
     char source_retry_notice[80];
     time_t deadline;
     kl_position resume;
+    kl_relocation relocated;
 #ifdef KL_DEVICE
     kl_find find;
+    cached_directory cached;
     kl_find_hit search_jump;
     size_t highlight_start, highlight_end;
     char *link_fragment;
@@ -188,6 +207,7 @@ typedef struct {
 
 #ifdef KL_DEVICE
 static void remember_link(reading *app, size_t chapter, size_t anchor, kl_fixed_view fixed);
+static uint64_t animation_clock(void);
 static int promote_local_preload(reading *app, size_t index);
 static int finish_local_preload(reading *app);
 static void close_local_preload(reading *app);
@@ -331,6 +351,9 @@ static const char *remember_source_retry(reading *app) {
     time_t retry = kl_book_retry_at(&app->worker, today);
     if (!retry) return NULL;
     app->source_retry_at = retry;
+    /* A failed refresh can still have a readable cached copy. */
+    app->source_retry_target = is_cache_job(app) ? app->cache_index :
+                               app->job == READ_CHAPTER ? app->requested : SIZE_MAX;
 #ifdef KL_DEVICE
     if (app->book) kl_download_defer_source(app->downloads, app->book->source, retry);
 #endif
@@ -351,7 +374,7 @@ static int source_retry_waiting(const reading *app) {
 
 static int failed_read_waiting(const reading *app, size_t index) {
     return app->request_failed && index == app->requested &&
-           app->reader.status_message == app->source_retry_notice && source_retry_waiting(app);
+           index == app->source_retry_target && source_retry_waiting(app);
 }
 #endif
 
@@ -413,24 +436,46 @@ static void clear_link_request(reading *app) {
     app->link_return = 0;
     app->search_jump.end = 0;
 }
+
+/* A deliberate move within the visible chapter abandons the old jump. Keep
+   the source's retry deadline independent of the transient footer message. */
+static void stay_in_chapter(reading *app) {
+    if (app->request_failed && app->book && app->current < app->book->count && app->requested == app->current + 1 &&
+        strcmp(app->book->source, KL_LOCAL_SOURCE)) app->prefetch_attempted = 1;
+    app->requested = app->current;
+    app->direction = 0;
+    app->requested_entry = NULL;
+    app->annotation_jump = 0;
+    clear_link_request(app);
+    app->request_failed = 0;
+    app->reader.status_message = NULL;
+}
 #endif
 
-static int request_chapter(reading *app, size_t index, int direction) {
+static int request_chapter_as(reading *app, size_t index, int direction, kl_content_mode mode) {
     struct timespec now;
 #ifdef KL_DEVICE
     if (index != app->requested) app->annotation_jump = 0;
     if (!direction) app->page_direction = 0;
 #endif
     app->requested = index;
+    app->read_mode = mode;
     app->direction = direction;
     app->request_failed = 0;
     app->reader.status_message = index == SIZE_MAX ? "正在读取目录" : "正在加载章节";
-    if (app->worker.pid && is_cache_job(app) && index == app->cache_index) {
+    if (mode == KL_CONTENT_READ && app->worker.pid && is_cache_job(app) && index == app->cache_index) {
         if (!app->open_cached && app->job == CACHE_CHAPTER) printf("prefetch=promoted chapter=%zu\n", index + 1);
         app->open_cached = 1;
         return 0;
     }
     cancel_request(app);
+#ifdef KL_DEVICE
+    if (mode == KL_CONTENT_READ && index == app->source_retry_target && source_retry_waiting(app)) {
+        app->request_failed = 1;
+        app->reader.status_message = app->source_retry_notice;
+        return -1;
+    }
+#endif
     if (kl_book_is_fixed(app->book, index)) return 0;
     if (orient_flow_chapter(app, index)) {
         app->request_failed = 1;
@@ -444,7 +489,7 @@ static int request_chapter(reading *app, size_t index, int direction) {
 #endif
     if (clock_gettime(CLOCK_MONOTONIC, &now) ||
         (index == SIZE_MAX ? kl_book_request_toc(app->book, 0, 0, &app->worker, app->program, app->worker_state) :
-                            kl_book_request(app->book, index, KL_CONTENT_READ, &app->worker, app->program,
+                            kl_book_request(app->book, index, mode, &app->worker, app->program,
                                             app->worker_state, 0))) {
         app->request_failed = 1;
         app->reader.status_message = "无法启动书源读取，点此重试";
@@ -454,9 +499,14 @@ static int request_chapter(reading *app, size_t index, int direction) {
     return 0;
 }
 
+static int request_chapter(reading *app, size_t index, int direction) {
+    return request_chapter_as(app, index, direction, KL_CONTENT_READ);
+}
+
 static int begin_chapter(reading *app, size_t index, int direction) {
     app->requested_entry = NULL;
 #ifdef KL_DEVICE
+    app->annotation_jump = 0;
     clear_link_request(app);
 #endif
     return request_chapter(app, index, direction);
@@ -489,11 +539,14 @@ static void record_cache_gap(reading *app, size_t index) {
     if (app->downloads) {
         kl_download_task *task = reader_download(app, 0);
         size_t checked;
-        if (task && task->window) {
-            if (index >= task->first && index - task->first < task->done) {
+        if (task && kl_download_partial(task)) {
+            int included = task->updates
+                ? index < app->book->count && app->book->chapters[index].new_chapter && task->state == KL_DOWNLOAD_COMPLETE
+                : index >= task->first && index - task->first < task->done;
+            if (included) {
                 kl_download_reset_progress(app->downloads, task, 0);
                 app->download_problem = "发现缺失章节，可继续补齐";
-            } else if (task->window_covers_book) {
+            } else if (task->covers_book) {
                 kl_download_confirm_coverage(app->downloads, task, 0);
                 app->download_problem = "发现缺失章节，可下载整本";
             }
@@ -527,7 +580,7 @@ static void reconcile_download(reading *app, const kl_book *next) {
     if (app->downloads) {
         kl_download_task *task = reader_download(app, 0);
         if (task && next->toc_hash != app->book->toc_hash) {
-            if (task->window) {
+            if (kl_download_partial(task)) {
                 kl_download_catalog_changed(app->downloads, task, next->linear_count);
                 return;
             }
@@ -583,6 +636,7 @@ static int finish_refresh(reading *app, int status, const char *code, const char
     reconcile_download(app, &next);
 #ifdef KL_DEVICE
     // Directory refresh can renumber chapter indices used by jump history.
+    close_cached_directory(&app->cached);
     if (next.toc_hash != book->toc_hash) {
         app->link_depth = 0;
         app->marks.results_dirty = 1;
@@ -590,6 +644,7 @@ static int finish_refresh(reading *app, int status, const char *code, const char
 #endif
     kl_book_close(book);
     *book = next;
+    if (!book->new_count) app->only_new = 0;
     app->prefetch_attempted = 0;
     printf("toc_refresh=ready chapters=%zu current=%zu\n", book->count, index == SIZE_MAX ? 0 : index + 1);
     if (index == SIZE_MAX) {
@@ -619,7 +674,8 @@ static void record_position_save(reading *app, int result) {
 static int mark_book_finished(reading *app) {
     const kl_book *book = app->book;
     const kl_core_reader *reader = &app->reader;
-    if (!book || !app->content || app->request_failed || app->current >= book->count ||
+    if (!book || !app->content || app->request_failed || (app->hold_position && !reader->anchor) ||
+        app->current >= book->count ||
         app->current + 1 != book->linear_count || !reader->layout.page_count ||
         reader->page + 1 != reader->layout.page_count) return 0;
     const char *last = book->chapters[app->current].url;
@@ -631,7 +687,7 @@ static int mark_book_finished(reading *app) {
 static void record_book_finished(reading *app) {
     if (!mark_book_finished(app)) return;
     record_position_save(app, kl_book_save(app->book, app->current, &app->reader, app->position,
-                                          app->resume.finished_chapter));
+                                          app->resume.finished_chapter, &app->relocated));
 }
 
 static void release_chapter(reading *app) {
@@ -693,109 +749,6 @@ static size_t txt_heading_end(const char *text, size_t length, const char *title
            ? last : 0;
 }
 
-static kl_core_layout_image read_chapter_image(const char *json, size_t length, const char *key,
-                                               size_t remaining_pixels) {
-    enum { IMAGE_BYTES = 256 * 1024, IMAGE_PIXELS = 1024 * 1024 };
-    kl_core_layout_image image = {0};
-    if (!kl_core_json_has(json, length, key)) return image;
-    size_t limit = 4 * ((IMAGE_BYTES + 2) / 3);
-    if (length < limit) limit = length;
-    char *encoded = malloc(limit + 1);
-    if (!encoded) return image;
-    size_t bytes;
-    int width, height, channels;
-    if (!kl_core_json_str(json, length, key, encoded, limit + 1) &&
-        !kl_decode_base64(encoded, IMAGE_BYTES, &bytes) &&
-        stbi_info_from_memory((const unsigned char *)encoded, (int)bytes, &width, &height, &channels) &&
-        width > 0 && height > 0 && width <= IMAGE_PIXELS / height &&
-        (size_t)width <= remaining_pixels / (size_t)height) {
-        unsigned char *pixels = stbi_load_from_memory((const unsigned char *)encoded, (int)bytes,
-                                                      &width, &height, &channels, 2);
-        if (pixels) {
-            size_t count = (size_t)width * height;
-            for (size_t i = 0; i < count; i++) {
-                unsigned alpha = pixels[2 * i + 1];
-                pixels[i] = (pixels[2 * i] * alpha + 255 * (255 - alpha) + 127) / 255;
-            }
-            image = (kl_core_layout_image){.pixels = pixels, .pixel_width = width, .pixel_height = height,
-                                      .flags = KL_CORE_IMAGE_STRETCH, .align = 1};
-        }
-    }
-    free(encoded);
-    return image;
-}
-
-static kl_core_layout_image read_chapter_title_image(const kl_worker *worker, int *style) {
-    kl_core_layout_image image = read_chapter_image(worker->reply, worker->length,
-                                                    "result.chapterTitleImageBase64", SIZE_MAX);
-    if (!image.pixels) return image;
-    int inline_image;
-    long preferred_width;
-    if (style && !kl_core_json_bool(worker->reply, worker->length, "result.chapterTitleImageOptions.inline", &inline_image))
-        *style = inline_image ? KL_CORE_OPENING_IMAGE_INLINE : KL_CORE_OPENING_IMAGE_BLOCK;
-    if (!kl_core_json_int(worker->reply, worker->length, "result.chapterTitleImageOptions.width", &preferred_width) &&
-        preferred_width >= -100 && preferred_width <= 4096) {
-        image.sizing.width = preferred_width < 0 ? (int)preferred_width * 1000 : (int)preferred_width;
-        image.sizing.percent = preferred_width < 0;
-    }
-    return image;
-}
-
-enum { SOURCE_IMAGE_PIXELS = 2 * 1024 * 1024 };
-
-typedef struct {
-    kl_epub *assets;
-    kl_core_reader view;
-    size_t remaining, visited;
-} illustration_batch;
-
-static int add_illustration(const char *json, size_t length, void *context) {
-    illustration_batch *batch = context;
-    kl_epub *assets = batch->assets;
-    if (batch->visited++ >= KL_SOURCE_IMAGE_LIMIT || !batch->remaining) return -1;
-    long first, last;
-    if (kl_core_json_int(json, length, "start", &first) || kl_core_json_int(json, length, "end", &last) ||
-        first < 0 || last <= first) return 0;
-    const kl_core_reader *view = &batch->view;
-    size_t start = (size_t)first, end = (size_t)last;
-    if (view->projection) {
-        start = kl_text_to_display(view, start, KL_TEXT_START);
-        end = kl_text_to_display(view, end, KL_TEXT_END);
-    }
-    static const char label[] = "〔插图〕";
-    if (start >= end || end > view->length || end - start != sizeof(label) - 1 ||
-        memcmp(view->text + start, label, sizeof(label) - 1) ||
-        (assets->image_count && assets->images[assets->image_count - 1].end > start)) return 0;
-    kl_core_layout_image image = read_chapter_image(json, length, "base64", batch->remaining);
-    if (!image.pixels) return 0;
-    image.start = start;
-    image.end = end;
-    image.align = 0;
-    image.flags = 0;
-    image.width = image.source_width = image.pixel_width;
-    image.height = image.source_height = image.pixel_height;
-    // Fit to the reading area, leaving room for prose below tall pictures.
-    image.sizing.width = -90000;
-    image.sizing.max_height = -55000;
-    image.sizing.percent = 1 | 8;
-    batch->remaining -= (size_t)image.width * image.height;
-    assets->image_planes[assets->image_plane_count++] = image.pixels;
-    assets->images[assets->image_count++] = image;
-    return 0;
-}
-
-static void read_illustrations(prepared_chapter *chapter, const kl_worker *worker,
-                               const char *display, size_t length) {
-    if (!kl_core_json_has(worker->reply, worker->length, "result.chapterImages")) return;
-    // Use the same pixel ownership and release path as reflowable EPUBs.
-    kl_epub *assets = &chapter->epub;
-    assets->images = calloc(KL_SOURCE_IMAGE_LIMIT, sizeof(*assets->images));
-    if (!assets->images) return;
-    illustration_batch batch = {.assets = assets, .remaining = SOURCE_IMAGE_PIXELS,
-        .view = {.text = display, .length = length, .projection = chapter->projection}};
-    (void)kl_core_json_array_view(worker->reply, worker->length, "result.chapterImages", add_illustration, &batch);
-}
-
 static int prepare_text_reader(kl_core_reader *reader, const char *text, size_t length,
                                const kl_core_reader_style *style, int width, int height, const char *menu_font,
                                int local_book, const prepared_chapter *chapter, const char *opening_title) {
@@ -851,7 +804,7 @@ static int prepare_chapter(prepared_chapter *chapter, const kl_worker *worker,
         }
     } else {
         char page_title[256], display_title[256];
-        if (!local_book) chapter->title_image = read_chapter_title_image(worker, &chapter->title_image_style);
+        if (!local_book) chapter->title_image = kl_chapter_title_image(worker, &chapter->title_image_style);
         int has_page_title = !local_book &&
             !kl_core_json_str(worker->reply, worker->length, "result.chapterPageTitle", page_title, sizeof(page_title)) &&
             page_title[0];
@@ -884,7 +837,8 @@ static int prepare_chapter(prepared_chapter *chapter, const kl_worker *worker,
             chapter->txt_heading->end = title_end;
         }
         if (!local_book) {
-            read_illustrations(chapter, worker, display, display_length);
+            kl_core_reader view = {.text = display, .length = display_length, .projection = chapter->projection};
+            kl_chapter_illustrations(epub, worker, &view);
             kl_text_projection_illustrations(&chapter->projection, worker, text, length);
         }
         const char *opening_title = local_book || title_end ? NULL : visible_title;
@@ -915,6 +869,7 @@ static int adopt_chapter(reading *app, prepared_chapter *chapter, prepared_chapt
     kl_epub *epub = &chapter->epub;
     int start_over = 0;
     int missing_link = 0;
+    kl_relocation relocated = {0};
 #ifdef KL_DEVICE
     if (app->find.scan.current && !app->search_jump.end && !app->find.active) kl_find_clear_scan(&app->find);
     app->highlight_end = 0;
@@ -948,16 +903,28 @@ static int adopt_chapter(reading *app, prepared_chapter *chapter, prepared_chapt
 #endif
     if (epub->document.text && app->requested_entry) {
         go_to_epub_anchor(&next, &epub->document, app->requested_entry->fragment);
+    } else if (app->job == REFRESH_CHAPTER && app->hold_position) {
+        /* A retry must search for the saved passage, not the temporary page zero. */
+        kl_position saved;
+        start_over = kl_book_read_position(app->position, app->book->source, app->book->toc_url, &saved) ||
+                     strcmp(saved.chapter, app->book->chapters[app->requested].url) ||
+                     kl_book_restore(&saved, &next, &relocated);
     } else if (app->job == REFRESH_CHAPTER) {
-        start_over = kl_book_relocate(&app->reader, &next) != 0;
+        relocated = app->relocated;
+        start_over = kl_book_relocate(&app->reader, &next, &relocated) != 0;
     } else if (app->current == SIZE_MAX && !strcmp(app->resume.chapter, app->book->chapters[app->requested].url)) {
-        start_over = kl_book_restore(&app->resume, &next) != 0;
+        start_over = kl_book_restore(&app->resume, &next, &relocated) != 0;
     } else if (app->direction < 0) {
         next.page = next.layout.page_count - 1;
         next.anchor = next.layout.pages[next.page].start;
     }
-    record_position_save(app, kl_book_save(app->book, app->requested, &next, app->position,
-                                          app->resume.finished_chapter));
+    /* Opening a fallback page is not a reading action. Leave the last good
+       position on disk for another device, a refresh, or a later reopen. */
+    app->hold_position = start_over || missing_link;
+    app->relocated = app->hold_position ? (kl_relocation){0} : relocated;
+    if (!app->hold_position)
+        record_position_save(app, kl_book_save(app->book, app->requested, &next, app->position,
+                                              app->resume.finished_chapter, &app->relocated));
     if (previous) {
         *previous = (prepared_chapter){
             .reader = app->reader, .txt_heading = app->txt_heading, .epub = app->epub, .notes = app->notes,
@@ -975,6 +942,11 @@ static int adopt_chapter(reading *app, prepared_chapter *chapter, prepared_chapt
     app->notes = chapter->notes;
     memcpy(app->source_title, chapter->source_title, sizeof(app->source_title));
     app->current = app->requested;
+    if (app->book->chapters[app->current].new_chapter) {
+        app->book->chapters[app->current].new_chapter = 0;
+        app->book->new_count--;
+        if (!app->book->new_count) app->only_new = 0;
+    }
 #ifdef KL_DEVICE
     clear_link_request(app);
     if (app->job == REFRESH_CHAPTER) app->layout_revision++;
@@ -982,10 +954,10 @@ static int adopt_chapter(reading *app, prepared_chapter *chapter, prepared_chapt
 #endif
     resolve_navigation(app);
     app->requested_entry = NULL;
-    app->prefetch_attempted = 0;
+    app->prefetch_attempted = app->read_mode == KL_CONTENT_OFFLINE_OPEN;
     app->reader.status_message = missing_link == 2 ? "正文已更新，请重新查找" :
                                  missing_link ? "链接锚点缺失，已打开章首" :
-                                 start_over ? "未定位到原进度，从章首阅读" : NULL;
+                                 start_over ? "未找到原文，已保留上次进度" : NULL;
     printf("chapter=%zu page=%zu offset=%zu px=%u ppi=%u body_px=%u\n",
            app->current + 1, app->reader.page + 1, app->reader.anchor, app->reader.px,
            kl_core_reader_style_ppi(&app->reader.style), kl_core_reader_text_pixels(&app->reader));
@@ -993,7 +965,7 @@ static int adopt_chapter(reading *app, prepared_chapter *chapter, prepared_chapt
     if (epub->document.text)
         printf("epub headings=%zu images=%zu\n", epub->heading_count, epub->image_count);
     else if (next.image_count)
-        printf("chapter images=%zu\n", next.image_count);
+        printf("chapter images=%zu planes=%zu\n", next.image_count, app->epub.image_plane_count);
     if (app->notes.reference_count)
         printf("chapter footnotes=%zu page_lines=%zu\n", app->notes.reference_count,
                kl_core_footnotes_page_lines(&next.layout, next.page));
@@ -1026,7 +998,7 @@ static int finish_request(reading *app) {
         kl_worker_close(&app->worker);
         // The first request already saved the complete chapter, even during a refresh.
         if (!clock_gettime(CLOCK_MONOTONIC, &now) &&
-            !kl_book_request(app->book, chapter, cache ? KL_CONTENT_CACHE : KL_CONTENT_READ,
+            !kl_book_request(app->book, chapter, cache ? KL_CONTENT_CACHE : app->read_mode,
                              &app->worker, app->program, app->worker_state, 1)) {
             app->deadline = now.tv_sec + CHAPTER_TIMEOUT_SECONDS;
             return 0;
@@ -1070,7 +1042,10 @@ static int finish_request(reading *app) {
         begin_chapter(app, index, 0);
         return 1;
     }
-    if (index != SIZE_MAX && status == 1) {
+    int cache_lost = 0;
+    if (index != SIZE_MAX && status == 1 && app->read_mode == KL_CONTENT_OFFLINE_OPEN)
+        (void)kl_core_json_bool(app->worker.reply, app->worker.length, "result.missing", &cache_lost);
+    if (index != SIZE_MAX && status == 1 && !cache_lost) {
         prepared_chapter chapter = {0};
         kl_core_reader_style style = app->reader.style;
         if (!app->content && !app->custom_style) {
@@ -1105,11 +1080,14 @@ static int finish_request(reading *app) {
     app->request_failed = 1;
     int network_error = !strcmp(code, "NETWORK_FAILED");
     // Ordinary reads only contact the source after the cache lookup misses.
-    if (network_error || !strcmp(code, "SOURCE_HTTP_FAILED") || !strcmp(code, "RATE_LIMITED") ||
-        !strcmp(code, "SOURCE_LOGIN_REQUIRED") || !strcmp(code, "SOURCE_PAGE_TOO_LARGE"))
+    if (cache_lost || network_error || !strcmp(code, "SOURCE_HTTP_FAILED") || !strcmp(code, "RATE_LIMITED") ||
+        !strcmp(code, "SOURCE_LOGIN_REQUIRED") || !strcmp(code, "SOURCE_PAGE_TOO_LARGE") ||
+        !strcmp(code, "SOURCE_PAGE_INCOMPLETE"))
         record_cache_gap(app, index);
     const char *rule_problem = kl_book_rule_problem(code);
-    if (!strcmp(code, "SCRIPT_TIMEOUT"))
+    if (cache_lost)
+        app->reader.status_message = "缓存已失效，联网后点此重试";
+    else if (!strcmp(code, "SCRIPT_TIMEOUT"))
         app->reader.status_message = "书源脚本超时，点此重试";
     else if (rule_problem)
         app->reader.status_message = rule_problem;
@@ -1164,6 +1142,7 @@ static int open_reading(reading *app, const char *text, size_t length, int width
 static void close_reading(reading *app) {
     cancel_request(app);
 #ifdef KL_DEVICE
+    close_cached_directory(&app->cached);
     clear_link_request(app);
     app->link_depth = 0;
     close_local_preload(app);
@@ -1244,9 +1223,8 @@ static void start_refresh(reading *app, worker_job job) {
     app->deadline = now.tv_sec + CHAPTER_TIMEOUT_SECONDS;
     app->toc_notice = chapter ? "正在刷新本章…" : NULL;
     if (chapter) {
-        app->requested = app->current;
-        app->request_failed = 0;
-        app->reader.status_message = NULL;
+        app->read_mode = KL_CONTENT_READ;
+        stay_in_chapter(app);
     }
     puts(chapter ? "chapter_refresh=started" : "toc_refresh=started");
 }
@@ -1380,6 +1358,7 @@ static void prefetch_next(reading *app) {
     if (index >= app->book->count) return;
     if (kl_book_is_fixed(app->book, index)) return;
     if (remote) {
+        if (source_retry_waiting(app)) return;
         (void)start_cache(app, index, CACHE_CHAPTER);
         return;
     }
@@ -1413,6 +1392,7 @@ static void close_whole_pagination(whole_pagination *pages) {
 }
 
 static void suspend_layout_workers(reading *app) {
+    kl_worker_close(&app->cached.worker);
     if (app->local && !app->local->opening && app->local->worker.pid) {
         close_local_preload(app);
         app->prefetch_attempted = 0;
@@ -1554,7 +1534,7 @@ static kl_page_progress whole_progress(const reading *app, size_t chapter, size_
 
 static size_t pagination_download_count(const reading *app) {
     const kl_download_task *task = app->shelf_id ? kl_download_find(app->downloads, app->shelf_id, app->shelf_binding) : NULL;
-    if (task) return task->first + task->done;
+    if (task) return task->updates ? 0 : task->first + task->done;
     return app->download_next == SIZE_MAX ? 0 : app->download_next;
 }
 
@@ -1684,7 +1664,7 @@ static int schedule_download(reading *app) {
     return 1;
 }
 
-static void toggle_download(reading *app) {
+static void toggle_download(reading *app, int updates) {
     app->download_problem = NULL;
     if (app->job != REFRESH_CHAPTER) app->toc_notice = NULL;
     if (app->downloads) {
@@ -1695,10 +1675,18 @@ static void toggle_download(reading *app) {
         else {
             if (source_retry_waiting(app) && task->retry_at < app->source_retry_at)
                 task->retry_at = app->source_retry_at;
-            int whole = task->window && task->state == KL_DOWNLOAD_COMPLETE;
-            if (whole ? kl_download_prepare(app->downloads, task, 0) : kl_download_start(app->downloads, task))
-                app->download_problem = "无法保存下载任务";
+            int failed;
+            if (updates) failed = kl_download_updates(app->downloads, task);
+            else if (task->updates || (task->window && task->state == KL_DOWNLOAD_COMPLETE))
+                failed = kl_download_prepare(app->downloads, task, 0);
+            else failed = kl_download_start(app->downloads, task);
+            if (failed) app->download_problem = failed == KL_DOWNLOAD_NO_SPACE ?
+                KL_DOWNLOAD_SPACE_NOTICE : "无法保存下载任务";
         }
+        return;
+    }
+    if (updates) {
+        app->download_problem = "请先将本书加入书架";
         return;
     }
     if (app->download_running) {
@@ -1746,7 +1734,7 @@ static kl_offline_state reader_download_action(void *context) {
     reading *app = context;
     if (app->cloud_book) {
         if (save_cloud_copy(app)) app->reader.status_message = "无法保存离线副本，请重试";
-    } else if (reader_offline_state(app) != KL_OFFLINE_SAVED) toggle_download(app);
+    } else if (reader_offline_state(app) != KL_OFFLINE_SAVED) toggle_download(app, 0);
     return reader_offline_state(app);
 }
 
@@ -1802,6 +1790,12 @@ static int chapter_review_available(const reading *app) {
 static int book_loading(const reading *app) {
     return app->book && !app->content && !app->request_failed && app->worker.pid;
 }
+
+static int opening_failed(const reading *app) {
+    return app->book && !app->content && app->current == SIZE_MAX && app->request_failed;
+}
+
+static int draw_open_failure(painter *p, const reading *app, int from_shelf);
 
 static int restore_reader_menu(kl_core_reader *reader, kl_core_eink *display, int footer) {
     int header = kl_reader_menu_header_bottom(reader);
@@ -1886,6 +1880,11 @@ static int paint(reading *app, kl_core_eink *display, int from_shelf, reader_vie
     if (view == READER_TEXT) {
         app->painted_minute = chrome.clock / 60;
         app->status_dirty = 0;
+    }
+    if (view == READER_TEXT && opening_failed(app)) {
+        painter p = {kl_core_eink_draw_page(display), reader->width, reader->height, (int)display->line_length, reader->chrome};
+        if (!p.c || draw_open_failure(&p, app, from_shelf)) return -1;
+        return kl_core_eink_present(display, KL_CORE_EINK_UI, 0);
     }
     if (view == READER_TEXT && book_loading(app)) {
         painter p = {kl_core_eink_draw_page(display), reader->width, reader->height, (int)display->line_length, reader->chrome};
@@ -2009,7 +2008,7 @@ static int paint_settings_controls(reading *app, kl_core_eink *display, int from
 }
 
 typedef struct {
-    kl_core_ui_box title, total, cached, close, download, update, refresh, find;
+    kl_core_ui_box title, total, cached, close, download, update, refresh, find, updates, offline;
     kl_core_ui_box rows, previous, page_number, next, notice;
     int scale, row_height;
     size_t row_count;
@@ -2046,18 +2045,128 @@ static toc_layout arrange_toc(const reading *app) {
         .row_count = (size_t)rows,
     };
     if (online) {
-        int step = button_width + pad / 2;
+        int offline = app->book->linear_count && app->book->book_url[0];
+        int actions = 2 + (app->current != SIZE_MAX) + !!app->book->new_count + offline;
+        int gap = pad / 2;
+        int step = (w - 2 * inset + gap) / actions;
+        button_width = step - gap;
         layout.download = (kl_core_ui_box){inset, toolbar, button_width, button};
         layout.update = (kl_core_ui_box){inset + step, toolbar, button_width, button};
         if (app->current != SIZE_MAX)
             layout.refresh = (kl_core_ui_box){inset + 2 * step, toolbar, button_width, button};
+        if (app->book->new_count)
+            layout.updates = (kl_core_ui_box){inset + (actions - offline - 1) * step, toolbar, button_width, button};
+        if (offline)
+            layout.offline = (kl_core_ui_box){inset + (actions - 1) * step, toolbar, button_width, button};
     }
     return layout;
 }
 
-static size_t toc_pages(const kl_book *book, size_t rows) {
-    size_t count = kl_toc_count(book);
+static size_t directory_count(const reading *app) {
+    if (app->cached.active) return app->cached.count;
+    return app->only_new ? app->book->new_count : kl_toc_count(app->book);
+}
+
+static size_t toc_pages(const reading *app, size_t rows) {
+    size_t count = directory_count(app);
     return count ? (count - 1) / rows + 1 : 1;
+}
+
+static size_t directory_chapter(const kl_book *book, size_t raw) {
+    return book->navigation_count ? book->navigation[raw].chapter : raw;
+}
+
+static size_t directory_end(const kl_book *book) {
+    return book->navigation_count ? book->navigation_count : book->linear_count;
+}
+
+// The filtered view walks raw entries, including chapters hidden inside
+// collapsed volumes. Neither filtering nor paging changes the fold state.
+static size_t next_filtered(const kl_book *book, size_t raw, size_t end, const cached_directory *cache) {
+    for (; raw < end; ++raw) {
+        size_t chapter = directory_chapter(book, raw);
+        if (chapter >= book->count) continue;
+        if (cache ? chapter < cache->checked && book->chapters[chapter].offline_ready :
+                    book->chapters[chapter].new_chapter) return raw;
+    }
+    return SIZE_MAX;
+}
+
+static size_t directory_entry(const reading *app, size_t row) {
+    const kl_book *book = app->book;
+    const cached_directory *cache = app->cached.active ? &app->cached : NULL;
+    if (!app->only_new && !cache) return kl_toc_at(book, row);
+    if (row >= directory_count(app)) return SIZE_MAX;
+    size_t end = directory_end(book);
+    size_t raw = next_filtered(book, 0, end, cache);
+    for (size_t i = 0; i < row && raw != SIZE_MAX; ++i) raw = next_filtered(book, raw + 1, end, cache);
+    return raw;
+}
+
+static size_t toggle_updates(reading *app, size_t rows) {
+    close_cached_directory(&app->cached);
+    app->only_new = !app->only_new && app->book->new_count;
+    if (app->only_new) return 0;
+    size_t row = kl_toc_visible_row(app->book, toc_selected(app, app->current));
+    return row == SIZE_MAX ? 0 : row / rows;
+}
+
+static size_t toggle_cached(reading *app, size_t page, size_t rows) {
+    cached_directory *cache = &app->cached;
+    if (cache->active) {
+        size_t saved = cache->previous_page;
+        close_cached_directory(cache);
+        size_t pages = toc_pages(app, rows);
+        return saved < pages ? saved : pages - 1;
+    }
+    cache->previous_page = app->only_new ? 0 : page;
+    app->only_new = 0;
+    cache->active = 1;
+    return 0;
+}
+
+/* Verify only enough ordered rows to fill the page and offer a next page.
+   An unchecked row is never a hit, even if a prior scan marked it ready. */
+static int cached_directory_needs_more(const reading *app, size_t page, size_t rows) {
+    const cached_directory *cache = &app->cached;
+    return cache->active && !cache->failed && cache->checked < app->book->linear_count &&
+           cache->count <= (page + 1) * rows;
+}
+
+static int poll_cached_directory(reading *app, size_t page, size_t rows) {
+    cached_directory *cache = &app->cached;
+    if (!cached_directory_needs_more(app, page, rows) && !cache->worker.pid) return 0;
+    uint64_t now = animation_clock();
+    int redraw = 0;
+    if (cache->worker.pid) {
+        int status = kl_worker_poll(&cache->worker);
+        if (!status && now && now < cache->deadline) return 0;
+        int checked = status == 1 ? kl_book_take_cached_page(app->book, &cache->worker,
+                                                           cache->checked, cache->pending) : -1;
+        kl_worker_close(&cache->worker);
+        if (checked <= 0) {
+            cache->failed = 1;
+            return 1;
+        }
+        size_t end = cache->checked + (size_t)checked;
+        size_t before = cache->count;
+        while (cache->checked < end)
+            cache->count += app->book->chapters[cache->checked++].offline_ready;
+        if (!cached_directory_needs_more(app, page, rows)) return 1;
+        redraw = before != cache->count || now >= cache->redraw_after;
+    }
+    size_t hits = (page + 1) * rows + 1 - cache->count;
+    if (hits > KL_OFFLINE_BATCH) hits = KL_OFFLINE_BATCH;
+    int count = kl_book_request_cached_page(app->book, cache->checked, hits, &cache->worker,
+                                            app->program, app->worker_state);
+    if (count <= 0) {
+        cache->failed = 1;
+        return 1;
+    }
+    cache->pending = (size_t)count;
+    cache->deadline = now + CHAPTER_TIMEOUT_SECONDS * 1000;
+    if (redraw || !cache->redraw_after) cache->redraw_after = now + 900;
+    return redraw;
 }
 
 static int toc_contains(kl_core_ui_box box, int x, int y) {
@@ -2070,30 +2179,93 @@ static int draw_toc_button(painter *p, kl_core_ui_box box, const char *text, int
     return label(p, box, text, 1, primary && enabled ? 255 : 0);
 }
 
+typedef struct {
+    kl_core_ui_box leave, title, reason, directory, retry;
+    int scale;
+} failure_layout;
+
+static failure_layout arrange_failure(const reading *app) {
+    int w = app->reader.width, h = app->reader.height, scale = w < h ? w : h;
+    int inset = kl_core_ui_unit(scale, 48), pad = kl_core_ui_unit(scale, 26);
+    int height = kl_core_ui_unit(scale, 84), width = kl_core_ui_unit(scale, 254);
+    int left = (w - (app->book->count ? 2 * width + pad : width)) / 2;
+    int top = (h - 3 * height - pad) / 2;
+    failure_layout l = {
+        .scale = scale,
+        .leave = {inset, 0, kl_core_ui_unit(scale, 160), height},
+        .title = {inset, top, w - 2 * inset, height},
+        .reason = {inset, top + height, w - 2 * inset, height},
+        .retry = {left, top + 2 * height + pad, width, height},
+    };
+    if (app->book->count) {
+        l.directory = l.retry;
+        l.retry.x += width + pad;
+    }
+    return l;
+}
+
+static int draw_open_failure(painter *p, const reading *app, int from_shelf) {
+    failure_layout l = arrange_failure(app);
+    const char *title = app->requested < app->book->count ?
+                        kl_chapter_label(&app->book->chapters[app->requested]) : app->book->reading_name;
+    const char *reason = app->reader.status_message;
+    unsigned original = kl_core_font_current_size(p->font);
+    fill(p, (kl_core_ui_box){0, 0, p->w, p->h}, 255);
+    int failed = kl_core_font_size(p->font, kl_core_ui_text_size(l.scale, 32)) ||
+                 kl_draw_reader_header(p, (kl_core_ui_box){0, 0, p->w, l.leave.h}, l.leave, from_shelf) ||
+                 kl_ellipsized_label(p, l.reason, reason ? reason : "读取失败，请重试", 1, 0) ||
+                 (l.directory.w && draw_toc_button(p, l.directory, "选择章节", 1, 0)) ||
+                 draw_toc_button(p, l.retry, "重试", 1, 1) ||
+                 kl_core_font_size(p->font, kl_core_ui_text_size(l.scale, 46)) ||
+                 kl_ellipsized_label(p, l.title, title && *title ? title : "无法打开书籍", 1, 0);
+    return kl_core_font_size(p->font, original) || failed;
+}
+
+typedef enum { OPEN_IGNORE, OPEN_LEAVE, OPEN_PICK, OPEN_RETRY } failure_action;
+
+static failure_action failure_hit(const failure_layout *l, int x, int y) {
+    if (toc_contains(l->leave, x, y)) return OPEN_LEAVE;
+    if (toc_contains(l->directory, x, y)) return OPEN_PICK;
+    if (toc_contains(l->retry, x, y) || toc_contains(l->reason, x, y)) return OPEN_RETRY;
+    return OPEN_IGNORE;
+}
+
 static int draw_toc_rows(painter *p, const reading *app, const toc_layout *layout, size_t page) {
     const kl_book *book = app->book;
-    size_t start = page * layout->row_count, count = kl_toc_count(book);
-    size_t selected = kl_toc_visible_row(book, toc_selected(app, app->current));
+    size_t start = page * layout->row_count, count = directory_count(app);
+    const cached_directory *cache = app->cached.active ? &app->cached : NULL;
+    int filtered = app->only_new || cache;
+    size_t selected = filtered ? SIZE_MAX : kl_toc_visible_row(book, toc_selected(app, app->current));
     if (start >= count) return 0;
     size_t shown = count - start < layout->row_count ? count - start : layout->row_count;
     int row = layout->row_height, scale = layout->scale, inset = kl_core_ui_unit(scale, 24);
     kl_core_ui_box rows = layout->rows;
-    size_t index = kl_toc_at(book, start);
-    for (size_t i = 0; i < shown; i++, index = kl_toc_next(book, index)) {
+    size_t index = directory_entry(app, start);
+    const char *previous = NULL;
+    for (size_t i = 0; i < shown; ++i) {
+        if (i) index = filtered ? next_filtered(book, index + 1, directory_end(book), cache) : kl_toc_next(book, index);
+        if (index == SIZE_MAX) break;
         int y = rows.y + (int)i * row;
-        int current = start + i == selected;
+        const kl_toc_entry *entry = book->navigation_count && !filtered ? &book->navigation[index] : NULL;
+        size_t at = directory_chapter(book, index);
+        int current = cache ? at == app->current : start + i == selected;
+        const kl_chapter *chapter = entry ? NULL : &book->chapters[at];
+        int updated = !app->only_new && book->new_count && (at < book->count ?
+            book->chapters[at].new_chapter : entry && entry->collapsed &&
+            next_filtered(book, index + 1, entry->subtree_end, NULL) != SIZE_MAX);
         int badge_width = kl_core_ui_unit(scale, 90), badge_height = kl_core_ui_unit(scale, 46);
         kl_core_ui_box title = {rows.x + inset, y, rows.w - 2 * inset, row};
         fill(p, (kl_core_ui_box){title.x, y, title.w, 1}, 219);
-        if (current) {
+        if (current || updated) {
             kl_core_ui_box badge = {rows.x + rows.w - inset - badge_width, y + (row - badge_height) / 2,
                                badge_width, badge_height};
             if (kl_core_font_size(p->font, kl_core_ui_text_size(scale, 28)) ||
-                draw_toc_button(p, badge, "在读", 1, 1)) return -1;
-            title.w -= badge_width + inset;
+                draw_toc_button(p, badge, current ? "在读" : "新", 1, current)) return -1;
         }
-        const kl_toc_entry *entry = book->navigation_count ? &book->navigation[index] : NULL;
-        const kl_chapter *chapter = entry ? NULL : &book->chapters[index];
+        /* Align volume names even on rows without a reading or update badge. */
+        if (current || updated || (cache && chapter && chapter->volume_title &&
+                                   (app->current < book->count || book->new_count)))
+            title.w -= badge_width + inset;
         int can_fold = kl_toc_has_children(book, index);
         if (entry) {
             int indent = (int)entry->depth * kl_core_ui_unit(scale, 26);
@@ -2108,8 +2280,15 @@ static int draw_toc_rows(painter *p, const reading *app, const toc_layout *layou
             }
         }
         const char *volume = chapter ? chapter->volume_title : NULL;
-        const char *previous = chapter && i ? book->chapters[index - 1].volume_title : NULL;
-        if (volume && (!previous || strcmp(volume, previous))) {
+        if (volume && filtered) {
+            const char *name = chapter->display_volume_title ? chapter->display_volume_title : volume;
+            if (kl_core_font_size(p->font, kl_core_ui_text_size(scale, 27))) return -1;
+            int limit = title.w * 2 / 5, width = kl_reader_text_width(p->font, name);
+            if (width < 0 || width > limit) width = limit;
+            kl_core_ui_box group = {title.x + title.w - width, y, width, row};
+            if (kl_ellipsized_label(p, group, name, 0, 0)) return -1;
+            title.w -= width + inset;
+        } else if (volume && (!previous || strcmp(volume, previous))) {
             kl_core_ui_box group = title;
             group.h = row * 2 / 5;
             const char *display_volume = chapter->display_volume_title ? chapter->display_volume_title : volume;
@@ -2118,6 +2297,7 @@ static int draw_toc_rows(painter *p, const reading *app, const toc_layout *layou
             title.y += group.h;
             title.h -= group.h;
         }
+        previous = volume;
         if (kl_core_font_size(p->font, kl_core_ui_text_size(scale, 33)) ||
             kl_ellipsized_label(p, title, entry ? kl_toc_label(entry) : kl_chapter_label(chapter), 0,
                                entry && !can_fold && entry->chapter == SIZE_MAX ? 86 : 22)) return -1;
@@ -2125,52 +2305,93 @@ static int draw_toc_rows(painter *p, const reading *app, const toc_layout *layou
     return 0;
 }
 
+static const char *toc_download_label(const kl_download_task *task, int only_new) {
+    if (task->state == KL_DOWNLOAD_ACTIVE || task->state == KL_DOWNLOAD_QUEUED)
+        return task->updates ? "取消新章" : only_new ? (task->window ? "取消补齐" : "取消整本") : "取消下载";
+    if (only_new) {
+        if (task->updates && task->state == KL_DOWNLOAD_FAILED) return "重试新章";
+        if (task->updates && task->state == KL_DOWNLOAD_COMPLETE && task->total) return "检查缓存";
+        return "下载新章";
+    }
+    if (task->updates || task->state == KL_DOWNLOAD_COMPLETE)
+        return kl_download_saved(task) ? "检查缓存" : "下载整本";
+    return task->state == KL_DOWNLOAD_FAILED ? "重试下载" : "继续下载";
+}
+
 static int draw_toc(painter *p, const reading *app, size_t page, const toc_layout *layout) {
     int scale = layout->scale;
-    size_t pages = toc_pages(app->book, layout->row_count);
+    size_t pages = toc_pages(app, layout->row_count);
     char total[48], cached[64] = "", page_number[48];
-    size_t visible = kl_toc_count(app->book), all = app->book->navigation_count;
-    if (visible < all) snprintf(total, sizeof(total), "显示 %zu / %zu 项", visible, all);
+    size_t visible = directory_count(app), all = app->book->navigation_count;
+    if (app->only_new) snprintf(total, sizeof(total), "新章 · %zu 项", visible);
+    else if (visible < all) snprintf(total, sizeof(total), "显示 %zu / %zu 项", visible, all);
     else snprintf(total, sizeof(total), "%zu 项", visible);
     snprintf(page_number, sizeof(page_number), "%zu / %zu 页", page + 1, pages);
     if (app->download_next != SIZE_MAX)
         snprintf(cached, sizeof(cached), "已缓存 %zu / %zu 章", app->download_next, app->book->linear_count);
     const char *download = app->download_running ? "暂停下载" : download_waiting(app) ? "继续下载" :
                            app->download_next == app->book->linear_count ? "检查缓存" : "下载整本";
+    if (app->only_new) download = "下载新章";
     char task_notice[KL_DOWNLOAD_NOTICE];
     const char *notice = app->toc_notice ? app->toc_notice : app->download_problem;
     if (app->downloads && app->shelf_id) {
         const kl_download_task *task = kl_download_find(app->downloads, app->shelf_id, app->shelf_binding);
         if (task) {
-            if (task->window_covers_book) snprintf(cached, sizeof(cached), "整本已缓存");
+            if (task->covers_book) snprintf(cached, sizeof(cached), "整本已缓存");
+            else if (task->updates && task->state == KL_DOWNLOAD_COMPLETE) {
+                if (task->done) snprintf(cached, sizeof(cached), "上次已存 %zu 个新章", task->done);
+                else snprintf(cached, sizeof(cached), "暂无新章");
+            }
+            else if (task->updates && task->total) snprintf(cached, sizeof(cached), "新章已存 %zu / %zu", task->done, task->total);
             else if (task->window) snprintf(cached, sizeof(cached), "补齐 %zu / %zu 章", task->done,
                                        task->total ? task->total : task->window);
             else if (task->verify && task->total) snprintf(cached, sizeof(cached), "待检查 %zu 章", task->total);
             else if (task->total) snprintf(cached, sizeof(cached), "已缓存 %zu / %zu 章", task->done, task->total);
             else if (task->done) snprintf(cached, sizeof(cached), "已缓存 %zu 章", task->done);
-            download = task->state == KL_DOWNLOAD_ACTIVE || task->state == KL_DOWNLOAD_QUEUED ? "取消下载" :
-                       task->state == KL_DOWNLOAD_FAILED ? "重试下载" :
-                       task->state == KL_DOWNLOAD_COMPLETE ? (kl_download_saved(task) ? "检查缓存" : "下载整本") : "继续下载";
+            download = toc_download_label(task, app->only_new);
             if (!notice) notice = kl_download_problem(task, task_notice);
         }
     }
     if (!notice && app->current == SIZE_MAX && app->requested == SIZE_MAX)
         notice = app->reader.status_message;
+    const char *empty = NULL;
+    if (app->cached.active) {
+        int partial = app->cached.checked < app->book->linear_count;
+        cached[0] = 0;
+        if (partial) {
+            snprintf(total, sizeof(total), "已缓存 · 已找到 %zu 章", visible);
+            snprintf(cached, sizeof(cached), "已检查 %zu / %zu 章", app->cached.checked, app->book->linear_count);
+            snprintf(page_number, sizeof(page_number), "第 %zu 页", page + 1);
+        } else snprintf(total, sizeof(total), "已缓存 %zu 章", visible);
+        if (app->cached.failed) notice = "检查中断，点此重试";
+        else if (cached_directory_needs_more(app, page, layout->row_count)) notice = "正在检查本机缓存…";
+        if (!visible) {
+            empty = app->cached.failed ? "未能检查本机缓存" :
+                    partial ? "正在检查本机缓存…" : "暂无可离线阅读的章节";
+            if (!app->cached.failed) notice = partial ? NULL : "可返回全部章节，或联网后下载";
+            page_number[0] = 0;
+        }
+    }
     fill(p, (kl_core_ui_box){0, 0, p->w, p->h}, 255);
     if (kl_core_font_size(p->font, kl_core_ui_text_size(scale, 46)) ||
         label(p, layout->title, "目录", 0, 22) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(scale, 30)) ||
         draw_toc_button(p, layout->find, "查找", 1, 0) ||
-        draw_toc_button(p, layout->close, "‹ 返回正文", 1, 0) ||
+        draw_toc_button(p, layout->close, opening_failed(app) ? "‹ 返回" : "‹ 返回正文", 1, 0) ||
         label(p, layout->total, total, 0, 83) ||
         label(p, layout->cached, cached, 1, 83)) return -1;
     if (layout->download.w &&
-        (draw_toc_button(p, layout->download, download, 1, 1) ||
+        (draw_toc_button(p, layout->download, download, 1, !app->cached.active && !app->only_new) ||
          draw_toc_button(p, layout->update, app->job == REFRESH_TOC ? "更新中…" : "更新目录", 1, 0) ||
+         (layout->updates.w &&
+          draw_toc_button(p, layout->updates, app->only_new ? "取消筛选" : "只看新章", 1, app->only_new)) ||
+         (layout->offline.w &&
+          draw_toc_button(p, layout->offline, app->cached.active ? "取消筛选" : "已缓存", 1, app->cached.active)) ||
          (layout->refresh.w &&
           draw_toc_button(p, layout->refresh, app->job == REFRESH_CHAPTER ? "刷新中…" : "刷新本章", 1, 0))))
         return -1;
-    if (draw_toc_rows(p, app, layout, page) || kl_core_font_size(p->font, kl_core_ui_text_size(scale, 30))) return -1;
+    if ((empty && label(p, layout->rows, empty, 1, 0)) ||
+        draw_toc_rows(p, app, layout, page) || kl_core_font_size(p->font, kl_core_ui_text_size(scale, 30))) return -1;
     return (notice && kl_ellipsized_label(p, layout->notice, notice, 0, 83)) ||
            draw_toc_button(p, layout->previous, "‹ 上一页", page > 0, 0) ||
            label(p, layout->page_number, page_number, 1, 83) ||
@@ -2185,16 +2406,28 @@ static int paint_toc(const reading *app, kl_core_eink *display, size_t page, int
     unsigned original = kl_core_font_current_size(p.font);
     int result = draw_toc(&p, app, page, &layout);
     if (kl_core_font_size(p.font, original) || result || kl_core_eink_present(display, intent, 0)) return -1;
-    printf("toc_page=%zu/%zu chapters=%zu visible=%zu\n", page + 1, toc_pages(app->book, layout.row_count),
-           app->book->count, kl_toc_count(app->book));
+    printf("toc_page=%zu/%zu chapters=%zu visible=%zu\n", page + 1, toc_pages(app, layout.row_count),
+           app->book->count, directory_count(app));
     return 0;
+}
+
+static int show_directory(reading *app, kl_core_eink *display, reader_view *view, size_t *page) {
+    *view = READER_DIRECTORY;
+    close_cached_directory(&app->cached);
+    app->only_new = 0;
+    size_t current = toc_selected(app, app->current == SIZE_MAX ? app->requested : app->current);
+    size_t row = kl_toc_focus(app->book, current);
+    *page = row == SIZE_MAX ? 0 : row / arrange_toc(app).row_count;
+    return paint_toc(app, display, *page, KL_CORE_EINK_UI | KL_CORE_EINK_SCENE_UI);
 }
 
 static int save_position(reading *app) {
     app->animation_position_pending = 0;
     if (app->book && app->current == SIZE_MAX) return 0;
+    if (app->hold_position && !app->reader.anchor) return 0;
+    app->hold_position = 0;
     int result = app->book ? kl_book_save(app->book, app->current, &app->reader, app->position,
-                                        app->resume.finished_chapter) :
+                                        app->resume.finished_chapter, &app->relocated) :
                              kl_plain_save(&app->reader, app->position);
     record_position_save(app, result);
     return result;
@@ -2277,6 +2510,7 @@ static int jump_annotation(reading *app) {
     }
     size_t anchor;
     if (kl_annotation_resolve(entry, &app->reader, &anchor)) return 0;
+    if (app->request_failed) stay_in_chapter(app);
     size_t page = kl_core_layout_page_at(&app->reader.layout, anchor);
     if (page != app->reader.page) {
         size_t origin = kl_reader_original_anchor(&app->reader);
@@ -2321,6 +2555,7 @@ static int turn_page(reading *app, int direction) {
         return 1;
     }
     int result = kl_core_reader_turn(&app->reader, direction);
+    if (result > 0 && app->request_failed) stay_in_chapter(app);
     if (result > 0 && app->page_direction != direction) {
         app->page_direction = direction;
         if (app->book && !strcmp(app->book->source, KL_LOCAL_SOURCE)) app->prefetch_attempted = 0;
@@ -2407,16 +2642,24 @@ static int open_directory_entry(reading *app, size_t raw, int from_find) {
     if (app->book->grouped_volumes) entry = NULL;
     if (index == app->current) {
         if (app->job == READ_CHAPTER || app->job == REFRESH_CHAPTER || app->open_cached) cancel_request(app);
-        app->request_failed = 0;
-        reader->status_message = NULL;
-        if (entry || from_find) {
+        stay_in_chapter(app);
+        if (entry || from_find || app->hold_position) {
             go_to_epub_anchor(reader, &app->epub.document, entry ? entry->fragment : NULL);
+            app->hold_position = 0;
             save_position(app);
         }
+    } else if (app->cached.active && !from_find) {
+        /* A file may disappear after verification. Never turn a tap on
+           an offline row into an implicit request to the source. */
+        app->requested_entry = NULL;
+        app->annotation_jump = 0;
+        clear_link_request(app);
+        request_chapter_as(app, index, 0, KL_CONTENT_OFFLINE_OPEN);
     } else {
         begin_chapter(app, index, 0);
         app->requested_entry = entry;
     }
+    close_cached_directory(&app->cached);
     return 1;
 }
 
@@ -2443,6 +2686,7 @@ static void open_text_match(reading *app, size_t hit) {
         if (!begin_chapter(app, find->selected.chapter, 0)) app->search_jump = find->selected;
         return;
     }
+    if (app->request_failed) stay_in_chapter(app);
     reader->anchor = app->highlight_start = hit;
     app->highlight_end = app->find.match_end;
     reader->page = kl_core_layout_page_at(&reader->layout, hit);
@@ -2469,7 +2713,7 @@ static int open_epub_link(reading *app, int x, int y, int released_x, int releas
             reader->status_message = "书内链接目标不存在";
             return 1;
         }
-        reader->status_message = NULL;
+        stay_in_chapter(app);
     } else {
         char *fragment = strdup(link->fragment);
         if (!fragment) return 0;
@@ -2680,7 +2924,7 @@ static int poll_title_photo(reading *app) {
             kl_worker_close(worker);
             return 0;
         }
-        app->title_photo = read_chapter_title_image(worker, NULL);
+        app->title_photo = kl_chapter_title_image(worker, NULL);
     }
     if (!app->title_photo.pixels) {
         char code[40];
@@ -2708,6 +2952,9 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
     reader_view find_parent = READER_MENU;
     unsigned pending_strip = 0;
     while (!stop) {
+        if (!power->sleeping && !touched && view == READER_DIRECTORY && app->cached.active &&
+            poll_cached_directory(app, toc_page, arrange_toc(app).row_count) &&
+            paint_toc(app, display, toc_page, KL_CORE_EINK_UI)) return -1;
         if (pending_strip && !((view == READER_FIND && app->find.keyboard) ||
             (view == READER_MARKS && app->marks.keyboard))) pending_strip = 0;
         if (pending_strip && !kl_more_typing(input, &pending_strip)) {
@@ -2725,13 +2972,17 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             background_layout = !app->whole.retry_at || (!clock_gettime(CLOCK_MONOTONIC, &now) &&
                                 now.tv_sec >= app->whole.retry_at);
         }
-        int active_work = app->worker.pid || app->title_photo_worker.pid || app->shelf_open_worker.pid || app->status_task.pid ||
+        int active_work = app->worker.pid || app->cached.worker.pid || app->title_photo_worker.pid || app->shelf_open_worker.pid || app->status_task.pid ||
                           app->review_marks.worker.pid || app->comments.list.worker.pid || app->comments.thread.worker.pid ||
                           (app->auto_sync && app->auto_sync->worker.pid) ||
                           (app->downloads && app->downloads->active) || app->settings->wifi_task ||
                           app->settings->bluetooth_task || (app->local && (app->local->worker.pid || app->local->threaded)) ||
                           background_layout;
         int timeout = power->sleeping ? 5000 : active_work ? 100 : 1000;
+        // The pipe can reach EOF just before waitpid observes the exit.
+        // Do not pay a full polling interval between directory batches.
+        if (!power->sleeping && !touched && view == READER_DIRECTORY &&
+            app->cached.worker.pid && app->cached.worker.output < 0) timeout = 5;
         if (!power->sleeping && view == READER_FIND && app->find.scan.running && !touched)
             timeout = app->find.scan.worker.pid ? 80 : 0;
         if (!power->sleeping && display->animation.active) {
@@ -2750,6 +3001,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
         int worker_fd = -1;
         if (!touched && !dragging && !display->animation.active) {
             if (view == READER_FIND && app->find.scan.worker.pid) worker_fd = app->find.scan.worker.output;
+            else if (view == READER_DIRECTORY && app->cached.worker.pid) worker_fd = app->cached.worker.output;
             else if (app->worker.pid && !is_cache_job(app)) worker_fd = app->worker.output;
             else if (app->local && app->local->opening && app->local->worker.pid)
                 worker_fd = app->local->worker.output;
@@ -2860,7 +3112,12 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             int opening_chapter = previous_chapter == SIZE_MAX;
             uint64_t document = reader->document_hash;
             uint64_t toc_hash = app->book ? app->book->toc_hash : 0;
+            int filtering_cache = app->cached.active;
             int receipt = finish_request(app);
+            if (filtering_cache && !app->cached.active) {
+                touched = 0;
+                toc_page = 0;
+            }
             if (view == READER_FIND && receipt && (reader->document_hash != document ||
                 previous_chapter != app->current || (app->book && app->book->toc_hash != toc_hash))) {
                 // A pending refresh replaced the searched text. Never use offsets from the previous version.
@@ -2958,9 +3215,10 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                                  view == READER_TEXT && !rc && !touched && !app->worker.pid);
             if (receipt == OPEN_DIRECTORY) {
                 view = READER_DIRECTORY;
+                app->only_new = 0;
                 toc_page = 0;
             } else if (receipt && view == READER_DIRECTORY) {
-                size_t pages = toc_pages(app->book, arrange_toc(app).row_count);
+                size_t pages = toc_pages(app, arrange_toc(app).row_count);
                 if (toc_page >= pages) toc_page = pages - 1;
             }
             if (receipt && view == READER_DIRECTORY &&
@@ -2983,7 +3241,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             if (!touched && view == READER_TITLE_IMAGE && poll_title_photo(app) &&
                 paint(app, display, from_shelf, view, PAINT_SCENE)) return -1;
             if (!rc && !display->animation.active) {
-                int text_visible = view == READER_TEXT && !book_loading(app);
+                int text_visible = view == READER_TEXT && !book_loading(app) && !opening_failed(app);
                 int device_visible = view == READER_SETTINGS && app->settings->page == KL_SETTINGS_DEVICE;
                 if (!touched && poll_device_status(app, text_visible || device_visible) && device_visible &&
                     paint_settings_controls(app, display, from_shelf)) return -1;
@@ -3051,7 +3309,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             x = event.x;
             y = event.y;
             selection = (selection_gesture){0};
-            hold_deadline = view == READER_TEXT && !book_loading(app) ?
+            hold_deadline = view == READER_TEXT && !book_loading(app) && !opening_failed(app) ?
                             (event.at_ms ? event.at_ms : animation_clock()) + SELECT_HOLD_MS : 0;
             if (view == READER_MARKS && !app->marks.notice)
                 selection.handle = kl_annotations_handle(&app->marks, reader, (int)x, (int)y,
@@ -3102,6 +3360,20 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                 y < swipe_bottom && event.y < swipe_bottom &&
                 abs(dx) >= 80 && abs(dy) < abs(dx) / 2)
                 direction = dx < 0 ? 1 : -1;
+        }
+        if (view == READER_TEXT && opening_failed(app)) {
+            if (back) break;
+            failure_layout layout = arrange_failure(app);
+            failure_action action = tapped ? failure_hit(&layout, x, y) : direction ? OPEN_RETRY : OPEN_IGNORE;
+            if (tapped && action != failure_hit(&layout, event.x, event.y)) continue;
+            if (action == OPEN_LEAVE) break;
+            if (action == OPEN_PICK) {
+                if (show_directory(app, display, &view, &toc_page)) return -1;
+            } else if (action == OPEN_RETRY && !failed_read_waiting(app, app->requested)) {
+                request_chapter(app, app->requested, app->direction);
+                if (paint(app, display, from_shelf, view, PAINT_PAGE)) return -1;
+            }
+            continue;
         }
         if (view == READER_TEXT && tapped && reading_match(app)) {
             kl_match_action choice = kl_reader_match_hit(reader->width, reader->height, (int)x, (int)y);
@@ -3252,6 +3524,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             }
             pending_strip = 0;
             if (action == KL_FIND_OPEN) {
+                close_cached_directory(&app->cached);
                 if (app->find.text) open_text_match(app, target);
                 else open_directory_entry(app, target, 1);
                 view = READER_TEXT;
@@ -3266,6 +3539,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
         if (view == READER_DIRECTORY) {
             toc_layout layout = arrange_toc(app);
             if (tapped && toc_contains(layout.find, x, y)) {
+                kl_worker_close(&app->cached.worker);
                 find_parent = view;
                 view = READER_FIND;
                 kl_find_open(&app->find, 0);
@@ -3273,24 +3547,41 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                 continue;
             }
             if (back || (tapped && toc_contains(layout.close, x, y))) {
+                close_cached_directory(&app->cached);
                 if (app->job == REFRESH_CHAPTER) cancel_request(app);
                 view = READER_TEXT;
                 if (paint(app, display, from_shelf, view, PAINT_SCENE)) return -1;
                 continue;
             }
             if (tapped && toc_contains(layout.download, x, y)) {
-                toggle_download(app);
+                toggle_download(app, app->only_new);
                 if (paint_toc(app, display, toc_page, KL_CORE_EINK_UI)) return -1;
                 continue;
             }
             if (tapped && (toc_contains(layout.update, x, y) || toc_contains(layout.refresh, x, y))) {
+                if (app->cached.active) toc_page = toggle_cached(app, toc_page, layout.row_count);
                 start_refresh(app, toc_contains(layout.update, x, y) ? REFRESH_TOC : REFRESH_CHAPTER);
+                if (paint_toc(app, display, toc_page, KL_CORE_EINK_UI)) return -1;
+                continue;
+            }
+            if (tapped && toc_contains(layout.updates, x, y)) {
+                toc_page = toggle_updates(app, layout.row_count);
+                if (paint_toc(app, display, toc_page, KL_CORE_EINK_UI)) return -1;
+                continue;
+            }
+            if (tapped && toc_contains(layout.offline, x, y)) {
+                toc_page = toggle_cached(app, toc_page, layout.row_count);
+                if (paint_toc(app, display, toc_page, KL_CORE_EINK_UI)) return -1;
+                continue;
+            }
+            if (tapped && app->cached.failed && toc_contains(layout.notice, x, y)) {
+                app->cached.failed = 0;
                 if (paint_toc(app, display, toc_page, KL_CORE_EINK_UI)) return -1;
                 continue;
             }
             if (tapped && toc_contains(layout.rows, x, y)) {
                 size_t row = toc_page * layout.row_count + (y - (uint32_t)layout.rows.y) / (uint32_t)layout.row_height;
-                size_t raw = kl_toc_at(app->book, row);
+                size_t raw = directory_entry(app, row);
                 if (raw != SIZE_MAX) {
                     const kl_toc_entry *entry = app->book->navigation_count ? &app->book->navigation[raw] : NULL;
                     if (kl_toc_has_children(app->book, raw)) {
@@ -3312,7 +3603,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             if (tapped && toc_contains(layout.next, x, y)) direction = 1;
             size_t old = toc_page;
             if (direction < 0 && toc_page) toc_page--;
-            if (direction > 0 && toc_page + 1 < toc_pages(app->book, layout.row_count)) toc_page++;
+            if (direction > 0 && toc_page + 1 < toc_pages(app, layout.row_count)) toc_page++;
             if (toc_page != old && paint_toc(app, display, toc_page, KL_CORE_EINK_UI)) return -1;
             continue;
         }
@@ -3433,11 +3724,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                 continue;
             }
             if (action == KL_MENU_DIRECTORY) {
-                view = READER_DIRECTORY;
-                size_t current = toc_selected(app, app->current == SIZE_MAX ? app->requested : app->current);
-                size_t row = kl_toc_focus(app->book, current);
-                toc_page = row == SIZE_MAX ? 0 : row / arrange_toc(app).row_count;
-                if (paint_toc(app, display, toc_page, KL_CORE_EINK_UI | KL_CORE_EINK_SCENE_UI)) return -1;
+                if (show_directory(app, display, &view, &toc_page)) return -1;
                 continue;
             }
             if (action == KL_MENU_CLOSE || direction) {
@@ -3524,6 +3811,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             if (paint_page_and_save(app, display, from_shelf, view, turn, menu_closed)) return -1;
         } else if (menu_closed && paint(app, display, from_shelf, view, PAINT_MENU_CLOSE)) return -1;
     }
+    close_cached_directory(&app->cached);
     cancel_request(app);
     (void)save_position(app);
     return 0;
@@ -3643,7 +3931,7 @@ static int run_library(reading *app, kl_core_eink *display, kl_core_input *input
         if (!result) result = read_pages(&opened, display, input, cover, 1, power);
         kl_worker_close(&opened.opening_sync);
         if (!result && opened.shelf_open_recorded)
-            kl_shelf_cache_mark_opened(cache, &selected);
+            kl_shelf_cache_mark_opened(cache, &selected, book.new_count);
         close_reading(&opened);
         kl_book_close(&book);
         if (opened.reading_lease >= 0) close(opened.reading_lease);

@@ -39,6 +39,8 @@ struct Heading {
     title: String,
 }
 
+enum ImageRole { Cover, Document, Cached }
+
 pub(super) struct Book {
     zip: ZipWriter<File>,
     chapter: String,
@@ -91,6 +93,15 @@ impl Book {
     }
 
     fn image(&mut self, bytes: &[u8], cover: bool) -> Result<Option<String>> {
+        self.store_image(bytes, if cover { ImageRole::Cover } else { ImageRole::Document })
+    }
+
+    pub(super) fn cached_image(&mut self, bytes: &[u8]) -> Result<Option<String>> {
+        let Some(image) = covers::epub_illustration(bytes)? else { return Ok(None); };
+        self.store_image(&image, ImageRole::Cached)
+    }
+
+    fn store_image(&mut self, bytes: &[u8], role: ImageRole) -> Result<Option<String>> {
         let Some((media_type, extension)) = mime(bytes) else { return Ok(None); };
         if bytes.len() > epub::MAX_IMAGE || covers::image_dimensions(bytes)
             .and_then(|(w, h)| w.checked_mul(h)).is_none_or(|pixels| pixels == 0 || pixels > 8 * 1024 * 1024) {
@@ -100,19 +111,24 @@ impl Book {
         let index = match self.image_keys.get(&key).copied() {
             Some(index) => index,
             None => {
-                if self.images.len() >= epub::MAX_CHAPTERS || self.image_bytes + bytes.len() > MAX_IMAGES_BYTES {
+                // Offline exports stream one cached chapter at a time. The original
+                // aggregate input limit still applies to HTML, DOCX and RTF.
+                if matches!(role, ImageRole::Cached) {
+                    if self.images.len() >= epub::MAX_CHAPTERS { return Ok(None); }
+                } else if self.images.len() >= epub::MAX_CHAPTERS || self.image_bytes + bytes.len() > MAX_IMAGES_BYTES {
                     return Err("document contains too many images".into());
+                } else {
+                    self.image_bytes += bytes.len();
                 }
                 let index = self.images.len();
                 let path = format!("image-{index}.{extension}");
                 write_member(&mut self.zip, &path, bytes)?;
                 self.image_keys.insert(key, index);
                 self.images.push((media_type, path));
-                self.image_bytes += bytes.len();
                 index
             }
         };
-        if cover && self.cover.is_none() && extension != "gif" { self.cover = Some(index); }
+        if matches!(role, ImageRole::Cover) && self.cover.is_none() && extension != "gif" { self.cover = Some(index); }
         Ok(Some(self.images[index].1.clone()))
     }
 

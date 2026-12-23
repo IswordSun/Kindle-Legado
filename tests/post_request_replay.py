@@ -114,7 +114,8 @@ class PostReplay(ReplayHandler):
                     loop = post("read#loop", {"page": 1, "chapter": 1, "key": "marker#inside"}, retry=0)
                     self.reply({"body": "本章下半页。", "next": [loop]})
             elif chapter == 2 and number == 1:
-                self.reply({"body": "下一章正文。"})
+                previous = post("read#top", {"chapter": 1, "key": "marker#inside", "page": 1}, retry=0)
+                self.reply({"body": "下一章正文。", "next": [previous]})
             else:
                 self.send_error(400)
         else:
@@ -202,8 +203,8 @@ def verify(command, origin, server):
     assert [call[1] for call in server.calls] == [FORM, JSON, JSON, JSON, JSON], server.calls
 
     first, next_ = (row["url"] for row in chapters)
-    prior = dict(source=source, url=first, next=next_)
-    last = dict(source=source, url=next_)
+    prior = dict(source=source, toc_url=toc_url, url=first, next=next_)
+    last = dict(source=source, toc_url=toc_url, url=next_)
     server.calls.clear()
     full = ask("content", **prior)
     end = ask("content", **last)

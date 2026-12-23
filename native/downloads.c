@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
-enum { DOWNLOAD_TIMEOUT = 30, WINDOW_LIMIT = 100 };
+enum { DOWNLOAD_TIMEOUT = 30, WINDOW_LIMIT = KL_OFFLINE_BATCH };
 
 /* Use wall time like the worker so that sleep counts toward Retry-After.
    Ignore a stale deadline if the device clock was set back. */
@@ -77,8 +77,16 @@ static int paths(const kl_downloads *queue, const char *id, const char *binding,
 }
 
 static int save_status(const kl_downloads *queue, const kl_download_task *task, const char *status) {
+    errno = 0;
     char position[1024], path[1024], record[KL_URL_CAP + 160];
     if (paths(queue, task->id, task->binding, position, path)) return -1;
+    /* New chapters can be scattered across the book. Only persist counts
+       for display and reselect unread URLs from the current TOC on resume. */
+    if (task->updates) {
+        snprintf(record, sizeof(record), "updates-%s %zu %s %jd %zu\n",
+                 status, task->total, task->error[0] ? task->error : "-", (intmax_t)task->retry_at, task->done);
+        return kl_storage_replace_text(path, record);
+    }
     /* Never advance the full-book .download checkpoint past an earlier gap.
        A window has its own atomic status and length-delimited anchor URL. */
     if (task->window) {
@@ -99,6 +107,28 @@ static int save_status(const kl_downloads *queue, const kl_download_task *task, 
     return kl_storage_replace_text(path, record);
 }
 
+static int load_partial_status(kl_download_task *task, const char *status, size_t done, size_t total) {
+    if ((!strcmp(status, "complete") || !strcmp(status, "full")) && done == total) {
+        task->state = KL_DOWNLOAD_COMPLETE;
+        task->covers_book = !strcmp(status, "full");
+    }
+    else if (!strcmp(status, "failed")) task->state = KL_DOWNLOAD_FAILED;
+    else if (!strcmp(status, "cancelled")) task->state = KL_DOWNLOAD_CANCELLED;
+    else if (!strcmp(status, "paused")) task->state = KL_DOWNLOAD_PAUSED;
+    else return -1;
+    task->total = total;
+    task->done = done;
+    return 0;
+}
+
+static int load_updates(FILE *file, kl_download_task *task, const char *status, size_t total) {
+    size_t done;
+    if (fscanf(file, " %5zu", &done) != 1 || done > total || total > 16384 ||
+        fgetc(file) != '\n' || fgetc(file) != EOF || ferror(file)) return -1;
+    task->updates = 1;
+    return load_partial_status(task, status, done, total);
+}
+
 static int load_window(FILE *file, kl_download_task *task, const char *status, size_t total) {
     size_t window, first, done, length;
     char anchor[KL_URL_CAP];
@@ -108,20 +138,12 @@ static int load_window(FILE *file, kl_download_task *task, const char *status, s
         fgetc(file) != '\n' || fread(anchor, 1, length, file) != length || memchr(anchor, 0, length) ||
         fgetc(file) != EOF || ferror(file)) return -1;
     anchor[length] = '\0';
-    if ((!strcmp(status, "complete") || !strcmp(status, "full")) && total && done == total) {
-        task->state = KL_DOWNLOAD_COMPLETE;
-        task->window_covers_book = !strcmp(status, "full");
-    }
-    else if (!strcmp(status, "failed")) task->state = KL_DOWNLOAD_FAILED;
-    else if (!strcmp(status, "cancelled")) task->state = KL_DOWNLOAD_CANCELLED;
-    else if (!strcmp(status, "paused")) task->state = KL_DOWNLOAD_PAUSED;
-    else return -1;
+    if (load_partial_status(task, status, done, total) ||
+        (!total && task->state == KL_DOWNLOAD_COMPLETE)) return -1;
     task->anchor = strdup(anchor);
     if (!task->anchor) return -1;
     task->window = window;
     task->first = first;
-    task->total = total;
-    task->done = done;
     return 0;
 }
 
@@ -135,22 +157,22 @@ static void free_task(kl_download_task *task) {
 }
 
 int kl_download_saved(const kl_download_task *task) {
-    return task && task->state == KL_DOWNLOAD_COMPLETE && (!task->window || task->window_covers_book);
+    return task && task->state == KL_DOWNLOAD_COMPLETE && (!kl_download_partial(task) || task->covers_book);
 }
 
 /* The chapter files can change independently of the download checkpoint.
    Keep the old checkpoint until a new verification actually starts. */
 void kl_download_confirm_coverage(kl_downloads *queue, kl_download_task *task, int complete) {
     if (!task || task->state != KL_DOWNLOAD_COMPLETE) return;
-    if (!task->window) {
+    if (!kl_download_partial(task)) {
         if (!complete) {
             task->verify = 1;
             kl_download_reset_progress(queue, task, 0);
         }
         return;
     }
-    if (task->window_covers_book == !!complete) return;
-    task->window_covers_book = !!complete;
+    if (task->covers_book == !!complete) return;
+    task->covers_book = !!complete;
     (void)save_status(queue, task, complete ? "full" : "complete");
 }
 
@@ -180,6 +202,8 @@ kl_download_task *kl_download_track(kl_downloads *queue, kl_download_ref book, i
         int fields = fscanf(file, "%23s %5zu %47s %12jd", token, &total, task.error, &retry);
         int invalid = !strncmp(token, "window-", 7) &&
                       (fields != 4 || load_window(file, &task, token + 7, total));
+        if (!strncmp(token, "updates-", 8))
+            invalid = fields != 4 || load_updates(file, &task, token + 8, total);
         fclose(file);
         if (invalid) {
             if (!create) return NULL;
@@ -192,7 +216,7 @@ kl_download_task *kl_download_track(kl_downloads *queue, kl_download_ref book, i
             kl_download_defer_source(queue, book.source, task.retry_at);
         }
         if (!strcmp(task.error, "-")) task.error[0] = '\0';
-        if (!task.window) {
+        if (!kl_download_partial(&task)) {
             task.verify = !strncmp(token, "check-", 6);
             const char *status = task.verify ? token + 6 : token;
             if (task.verify) task.state = KL_DOWNLOAD_PAUSED;
@@ -236,6 +260,7 @@ kl_download_task *kl_download_track(kl_downloads *queue, kl_download_ref book, i
 static void release_work(kl_downloads *queue) {
     kl_worker_close(&queue->worker);
     kl_book_close(&queue->book);
+    queue->inspected = queue->checking = 0;
     queue->active = 0;
 }
 
@@ -255,15 +280,16 @@ int kl_download_start(kl_downloads *queue, kl_download_task *task) {
     time_t now = time(NULL);
     time_t until = kl_download_source_retry(queue, task->source, now);
     if (!waiting(task->retry_at, now) || task->retry_at < until) task->retry_at = until;
-    if (task->state == KL_DOWNLOAD_COMPLETE && !task->window) task->verify = 1;
-    task->window_covers_book = 0;
+    if (task->state == KL_DOWNLOAD_COMPLETE && !kl_download_partial(task)) task->verify = 1;
+    task->covers_book = 0;
     if (task->verify) task->done = 0;
     task->error[0] = '\0';
     /* A process restart keeps the task and checkpoint, and waits for an explicit resume. */
     if (save_status(queue, task, "paused")) {
+        int full = errno == ENOSPC;
         task->state = KL_DOWNLOAD_FAILED;
-        strcpy(task->error, "CHECKPOINT_FAILED");
-        return -1;
+        strcpy(task->error, full ? "STORAGE_FULL" : "CHECKPOINT_FAILED");
+        return full ? KL_DOWNLOAD_NO_SPACE : -1;
     }
     task->order = ++queue->next_order;
     task->state = KL_DOWNLOAD_QUEUED;
@@ -271,10 +297,10 @@ int kl_download_start(kl_downloads *queue, kl_download_task *task) {
     return 0;
 }
 
-int kl_download_prepare(kl_downloads *queue, kl_download_task *task, size_t chapters) {
+static int prepare(kl_downloads *queue, kl_download_task *task, size_t chapters, int updates) {
     if (!task || task->state == KL_DOWNLOAD_ACTIVE || task->state == KL_DOWNLOAD_QUEUED ||
         chapters > WINDOW_LIMIT) return -1;
-    if (!chapters && !task->window) return kl_download_start(queue, task);
+    if (!chapters && !updates && !kl_download_partial(task)) return kl_download_start(queue, task);
 
     char *anchor = NULL;
     if (chapters) {
@@ -292,16 +318,26 @@ int kl_download_prepare(kl_downloads *queue, kl_download_task *task, size_t chap
     kl_download_task next = *task;
     next.anchor = anchor;
     next.window = chapters;
+    next.updates = updates;
     next.first = next.total = next.done = 0;
-    next.verify = !chapters;
+    next.verify = !kl_download_partial(&next);
     next.state = KL_DOWNLOAD_PAUSED;
-    if (kl_download_start(queue, &next)) {
+    int result = kl_download_start(queue, &next);
+    if (result) {
         free(anchor);
-        return -1;
+        return result;
     }
     free(task->anchor);
     *task = next;
     return 0;
+}
+
+int kl_download_prepare(kl_downloads *queue, kl_download_task *task, size_t chapters) {
+    return prepare(queue, task, chapters, 0);
+}
+
+int kl_download_updates(kl_downloads *queue, kl_download_task *task) {
+    return prepare(queue, task, 0, 1);
 }
 
 void kl_download_cancel(kl_downloads *queue, kl_download_task *task) {
@@ -331,7 +367,7 @@ void kl_download_suspend(kl_downloads *queue) {
 void kl_download_yield_chapter(kl_downloads *queue, const char *id, const char *binding, const char *url) {
     if (!queue || !queue->active || !queue->worker.pid || !id || !url) return;
     const kl_download_task *task = &queue->tasks[queue->active - 1];
-    size_t index = task->first + task->done;
+    size_t index = task->updates ? queue->update_index : task->first + task->done;
     if (index < queue->book.linear_count && !strcmp(task->id, id) && !strcmp(task->binding, binding) &&
         !strcmp(queue->book.chapters[index].url, url)) kl_download_suspend(queue);
 }
@@ -356,14 +392,14 @@ void kl_download_close(kl_downloads *queue) {
 void kl_download_catalog_changed(kl_downloads *queue, kl_download_task *task, size_t total) {
     if (!task) return;
     /* Re-resolve the pinned chapter on the next dispatch. */
-    task->total = task->window ? 0 : total;
-    task->window_covers_book = 0;
-    if (task->window) task->first = task->done = 0;
+    task->total = kl_download_partial(task) ? 0 : total;
+    task->covers_book = 0;
+    if (kl_download_partial(task)) task->first = task->done = 0;
     if (task->done > total) task->done = total;
     if (task->state == KL_DOWNLOAD_ACTIVE) kl_download_suspend(queue);
     if (task->state == KL_DOWNLOAD_COMPLETE) {
         task->state = KL_DOWNLOAD_PAUSED;
-        (void)save_status(queue, task, task->window ? "paused" : "changed");
+        (void)save_status(queue, task, kl_download_partial(task) ? "paused" : "changed");
     }
 }
 
@@ -371,8 +407,8 @@ void kl_download_reset_progress(kl_downloads *queue, kl_download_task *task, siz
     if (!task) return;
     if (task->state == KL_DOWNLOAD_ACTIVE) release_work(queue);
     task->state = KL_DOWNLOAD_PAUSED;
-    task->done = task->window ? 0 : done;
-    task->window_covers_book = 0;
+    task->done = kl_download_partial(task) ? 0 : done;
+    task->covers_book = 0;
     task->error[0] = '\0';
     (void)save_status(queue, task, "paused");
 }
@@ -395,9 +431,11 @@ const char *kl_download_problem(const kl_download_task *task, char notice[KL_DOW
     if (rule) return rule;
     if (!strcmp(code, "NETWORK_FAILED")) return "连接失败";
     if (!strcmp(code, "RATE_LIMITED")) return "书源限流";
-    if (!strcmp(code, "STORAGE_FULL") || !strcmp(code, "CHECKPOINT_FAILED")) return "无法写入缓存或进度";
+    if (!strcmp(code, "STORAGE_FULL")) return KL_DOWNLOAD_SPACE_NOTICE;
+    if (!strcmp(code, "CHECKPOINT_FAILED")) return "下载进度保存失败";
     if (!strcmp(code, "TIMEOUT")) return "请求超时";
     if (!strcmp(code, "TOC_FAILED")) return "目录读取失败";
+    if (!strcmp(code, "CACHE_CHECK_FAILED")) return "缓存检查中断，请重试";
     if (!strcmp(code, "ANCHOR_MISSING")) return "起点已变，请重新选章";
     if (!strcmp(code, "SOURCE_HTTP_FAILED")) return "书源无法访问";
     return "下载失败";
@@ -429,9 +467,13 @@ int kl_download_poll(kl_downloads *queue, int may_start) {
         snprintf(queue->book.source, sizeof(queue->book.source), "%s", next->source);
         snprintf(queue->book.book_url, sizeof(queue->book.book_url), "%s", next->url);
         snprintf(queue->book.toc_url, sizeof(queue->book.toc_url), "%s", next->toc);
-        int failed = next->window ?
-            kl_book_request_window(&queue->book, next->anchor, next->window, &queue->worker, queue->program, queue->state) :
-            kl_book_request_toc(&queue->book, 0, 1, &queue->worker, queue->program, queue->state);
+        int failed;
+        if (next->updates)
+            failed = kl_book_request_updates(&queue->book, &queue->worker, queue->program, queue->state);
+        else
+            failed = kl_book_request_window(&queue->book, next->window ? next->anchor : "",
+                                            next->window ? next->window : KL_OFFLINE_BATCH,
+                                            &queue->worker, queue->program, queue->state);
         if (failed)
             fail(queue, next, "TOC_FAILED");
         queue->deadline = now.tv_sec + DOWNLOAD_TIMEOUT;
@@ -439,6 +481,7 @@ int kl_download_poll(kl_downloads *queue, int may_start) {
     }
 
     kl_download_task *task = &queue->tasks[queue->active - 1];
+    size_t index = task->updates ? queue->update_index : task->first + task->done;
     if (!queue->worker.pid) {
         /* A foreground read may have reported a limit between chapters.
            Finish any in-flight chapter before yielding to the next book. */
@@ -447,7 +490,18 @@ int kl_download_poll(kl_downloads *queue, int may_start) {
             return 1;
         }
         if (!may_start) return 0;
-        if (!kl_book_request(&queue->book, task->first + task->done, KL_CONTENT_CACHE,
+        if (task->done >= queue->inspected) {
+            int count = kl_book_request_batch(&queue->book, task->updates ? KL_BATCH_UPDATES : KL_BATCH_VERIFY,
+                                              index, &queue->worker, queue->program, queue->state);
+            if (count <= 0) {
+                fail(queue, task, "CACHE_CHECK_FAILED");
+                return 1;
+            }
+            queue->checking = (size_t)count;
+            queue->deadline = now.tv_sec + DOWNLOAD_TIMEOUT;
+            return 0;
+        }
+        if (!kl_book_request(&queue->book, index, KL_CONTENT_CACHE,
                              &queue->worker, queue->program, queue->state, 1)) {
             queue->deadline = now.tv_sec + DOWNLOAD_TIMEOUT;
             return 0;
@@ -459,7 +513,13 @@ int kl_download_poll(kl_downloads *queue, int may_start) {
     int receipt = kl_worker_poll(&queue->worker);
     if (!receipt && now.tv_sec < queue->deadline) return 0;
     int catalog = !queue->book.count;
-    int ok = receipt == 1 && (catalog ? !kl_book_take_toc(&queue->book, &queue->worker) : kl_book_cached(&queue->worker));
+    size_t batch = queue->checking;
+    int ok = receipt == 1;
+    if (ok) {
+        if (catalog) ok = !kl_book_take_toc(&queue->book, &queue->worker);
+        else if (batch) ok = !kl_book_take_checked(&queue->book, &queue->worker, index, batch, task->updates);
+        else ok = kl_book_cached(&queue->worker);
+    }
     char code[48] = "";
     if (!ok && receipt == 1)
         (void)kl_core_json_str(queue->worker.reply, queue->worker.length, "errorCode", code, sizeof(code));
@@ -467,17 +527,39 @@ int kl_download_poll(kl_downloads *queue, int may_start) {
         kl_download_defer_source(queue, task->source, kl_book_retry_at(&queue->worker, time(NULL)));
     kl_worker_close(&queue->worker);
     if (!ok) {
-        fail(queue, task, code[0] ? code : !receipt ? "TIMEOUT" : catalog ? "TOC_FAILED" : "READ_FAILED");
+        fail(queue, task, code[0] ? code : !receipt ? "TIMEOUT" : catalog ? "TOC_FAILED" :
+             batch ? "CACHE_CHECK_FAILED" : "READ_FAILED");
         return 1;
     }
 
     char position[1024];
-    size_t checked = task->done + 1;
+    /* The old checkpoint is display-only on resume. Recheck the files from
+       the beginning before advancing it. A check never counts as a fetch. */
+    if (catalog) queue->inspected = KL_OFFLINE_BATCH;
+    else if (batch) {
+        queue->inspected += batch;
+        queue->checking = 0;
+    }
+    size_t checked = catalog ? 0 : task->done + !batch;
+    errno = 0;
     int invalid = kl_book_position_path(position, sizeof(position), queue->progress, task->id, task->binding);
-    if (task->window) {
-        /* Recheck the actual files on every resume, including after power
-           loss. A previously downloaded chapter may since have been cleared. */
+    if (task->updates) {
         if (catalog) {
+            task->total = queue->book.new_count;
+            queue->update_index = 0;
+        } else if (!batch) {
+            ++queue->update_index;
+        }
+        while (queue->update_index < queue->book.linear_count) {
+            const kl_chapter *chapter = &queue->book.chapters[queue->update_index];
+            if (chapter->new_chapter) {
+                if (!chapter->offline_ready) break;
+                ++checked;
+            }
+            ++queue->update_index;
+        }
+    } else {
+        if (catalog && task->window) {
             size_t first = *task->anchor ? kl_book_find_chapter(&queue->book, task->anchor) : 0;
             if (first >= queue->book.linear_count) {
                 task->first = task->done = task->total = 0;
@@ -493,30 +575,27 @@ int kl_download_poll(kl_downloads *queue, int may_start) {
             task->first = first;
             task->total = queue->book.linear_count - first;
             if (task->total > task->window) task->total = task->window;
-            checked = 0;
+        } else if (catalog) {
+            task->total = queue->book.linear_count;
         }
         while (checked < task->total && queue->book.chapters[task->first + checked].offline_ready) ++checked;
-        task->done = checked;
-        task->window_covers_book = checked == queue->book.linear_count;
-        if (save_status(queue, task, task->window_covers_book ? "full" : checked == task->total ? "complete" : "paused")) {
-            fail(queue, task, "CHECKPOINT_FAILED");
-            return 1;
-        }
-    } else if (catalog && !invalid) {
-        checked = 0;
-        if (!task->verify) (void)kl_book_download_load(&queue->book, position, &checked);
-        task->total = queue->book.linear_count;
     }
-    if (invalid || (!task->window && kl_book_download_save(&queue->book, position, checked))) {
-        fail(queue, task, "CHECKPOINT_FAILED");
+    if (kl_download_partial(task)) {
+        task->done = checked;
+        task->covers_book = checked == queue->book.linear_count;
+        invalid = save_status(queue, task, task->covers_book ? "full" : checked == task->total ? "complete" : "paused");
+    } else if (!invalid) {
+        invalid = kl_book_download_save(&queue->book, position, checked);
+    }
+    if (invalid) {
+        fail(queue, task, errno == ENOSPC ? "STORAGE_FULL" : "CHECKPOINT_FAILED");
         return 1;
     }
     if (task->verify) {
-        /* The new zero checkpoint supersedes the old completion. A later
-           pause can now resume at the last successfully checked chapter. */
+        /* The first verified prefix has replaced the old completion. */
         task->verify = 0;
         if (save_status(queue, task, "paused")) {
-            fail(queue, task, "CHECKPOINT_FAILED");
+            fail(queue, task, errno == ENOSPC ? "STORAGE_FULL" : "CHECKPOINT_FAILED");
             return 1;
         }
     }

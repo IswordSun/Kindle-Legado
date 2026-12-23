@@ -12,6 +12,8 @@ from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 KEYWORD = "灯塔"
+# The Android parity suite uses /js/search for an ordinary JSON query.
+CONVERSION_SEARCH = "/js-conversion/search"
 BOOK = "灯塔上的信"
 AUTHOR = "测试作者"
 CHAPTERS = [
@@ -82,7 +84,7 @@ def make_routes():
             {"title": title, "url": f"chapter-{i}"}
             for i, (title, _) in enumerate(CHAPTERS, start=1)
         ]},
-        "/js/search": {"items": [{"title": "灯塔上的信", "url": "book"}]},
+        CONVERSION_SEARCH: {"items": [{"title": BOOK, "url": "book"}]},
     }
     for i, (_, body) in enumerate(CHAPTERS, start=1):
         routes[f"/html/chapter-{i}"] = "<article>" + "<br>".join(body.splitlines()) + "</article>"
@@ -97,11 +99,11 @@ class ReplayHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path.endswith("/search"):
-            keyword = "图书馆" if url.path == "/js/search" else KEYWORD
+            keyword = "图书馆" if url.path == CONVERSION_SEARCH else KEYWORD
             if parse_qs(url.query) != {"q": [keyword], "page": ["1"]}:
                 self.send_error(400, "unexpected search request")
                 return
-        if url.path == "/js/search":
+        if url.path == CONVERSION_SEARCH:
             agent = self.headers.get("X-Source-User-Agent")
             if not agent or agent != self.headers.get("User-Agent"):
                 self.send_error(400, "source user agent missing")
@@ -190,13 +192,13 @@ def verify_source_test(command, origin, routes):
 def verify_source_js(command, origin):
     spec = {
         "bookSourceName": "JS 请求头与繁简转换回放",
-        "bookSourceUrl": origin + "/js",
+        "bookSourceUrl": origin + "/js-conversion",
         "header": (
             '@js:const ua = java.getWebViewUA(); '
             'JSON.stringify({"User-Agent": ua, "X-Source-User-Agent": ua})'
         ),
         "searchUrl": (
-            '@js:' + json.dumps(origin + "/js/search?q=")
+            '@js:' + json.dumps(origin + CONVERSION_SEARCH + "?q=")
             + ' + encodeURIComponent(java.t2s(key)) + "&page=" + page'
         ),
         "ruleSearch": {
@@ -209,7 +211,7 @@ def verify_source_js(command, origin):
     response = request(command, "search", source=source, key="圖書館", page=1)
     assert response["ok"], response
     book, = response["result"]
-    assert (book["name"], book["bookUrl"]) == ("燈塔上的信", origin + "/js/book"), book
+    assert (book["name"], book["bookUrl"]) == ("燈塔上的信", origin + "/js-conversion/book"), book
     print("source JS: request user agent and both Chinese conversion directions passed")
 
 

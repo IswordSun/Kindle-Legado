@@ -191,6 +191,27 @@ static void illustrated_selection(const char *font, int w, int h, unsigned ppi) 
                               .chapter = "one", .quote = "风起了。\n船入港。"};
         assert(!kl_annotation_resolve(&mark, &reader, &offset) && offset == start);
         assert(kl_text_to_original(&reader, end, KL_TEXT_END) == mark.end);
+        /* The synced note was taken on a device without the paragraph break
+           or the picture. Compare the entire stroke, including its right end. */
+        kl_annotation older = {.chapter="one", .quote="风起了。　 船入港。", .note="靠岸",
+                               .contextual=1, .unique_quote=1, .before="开篇。", .after="结尾。"};
+        older.end = strlen(older.quote);
+        kl_annotations marks = {.entries=&older, .count=1};
+        kl_annotations_capture_anchors(&marks, &reader, "one");
+        assert(!kl_annotation_resolve(&older, &reader, &offset) && offset == start);
+        assert(older.resolved_start == mark.start && older.resolved_end == mark.end);
+        size_t size = (size_t)w*h;
+        uint8_t *old_ink = calloc(1, size), *ink = calloc(1, size);
+        assert(old_ink && ink);
+        assert(!kl_annotations_draw_ink(&marks, &reader, "one", old_ink, w));
+        marks.entries = &mark;
+        assert(!kl_annotations_draw_ink(&marks, &reader, "one", ink, w));
+        assert(memchr(ink, 90, size) && !memcmp(old_ink, ink, size));
+        free(old_ink);
+        free(ink);
+        older.end = older.start;
+        marks.entries = &older;
+        assert(kl_annotations_bookmarked(&marks, &reader, "one"));
         assert(kl_reader_restore_original_anchor(&reader, first) == first + 1);
         kl_text_projection_bind(&reader, NULL);
         if (decoded) assert(kl_core_selection_text(&reader, &sel, quote));

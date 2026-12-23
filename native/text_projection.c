@@ -9,6 +9,69 @@
 
 enum { STAGE_LIMIT = 128, EDIT_LIMIT = 8192 };
 
+static size_t spacing(const unsigned char *p) {
+    if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') return 1;
+    if (p[0] == 0xc2 && p[1] == 0xa0) return 2;
+    if (p[0] == 0xe3 && p[1] == 0x80 && p[2] == 0x80) return 3;
+    return 0;
+}
+
+/* Search the original prose, before inserting pictures or converting script.
+   Keep a prefix table and a ring of byte offsets only as long as the pattern.
+   Even an exact occurrence is ambiguous if a second one differs only in spacing. */
+kl_passage kl_text_find_passage(const char *text, const char *before, const char *quote,
+                                const char *after, size_t min_bytes) {
+    typedef struct { size_t prefix, offset; unsigned char byte; } step;
+    const kl_passage missing = {SIZE_MAX, SIZE_MAX};
+    const char *parts[] = {before, quote, after};
+    size_t capacity = strlen(before) + strlen(quote) + strlen(after);
+    if (!*quote || capacity < min_bytes) return missing;
+    step *pattern = malloc(capacity * sizeof(*pattern));
+    if (!pattern) return missing;
+    size_t n = 0, limits[3], leading = 0, quote_limit = 0;
+    for (size_t part = 0; part < 3; ++part) {
+        const unsigned char *p = (const unsigned char *)parts[part];
+        while (*p) {
+            size_t skip = spacing(p);
+            if (skip) { p += skip; continue; }
+            if (part == 1) {
+                size_t at = (size_t)(p - (const unsigned char *)quote);
+                if (n == limits[0]) leading = at;
+                quote_limit = at + 1;
+            }
+            size_t k = n ? pattern[n-1].prefix : 0;
+            while (k && pattern[k].byte != *p) k = pattern[k-1].prefix;
+            pattern[n].prefix = k + (n && pattern[k].byte == *p);
+            pattern[n++].byte = *p++;
+        }
+        limits[part] = n;
+    }
+    kl_passage result = missing;
+    if (n < min_bytes || limits[0] == limits[1]) goto done;
+    const unsigned char *body = (const unsigned char *)text;
+    for (size_t i = 0, k = 0, slot = 0; body[i];) {
+        size_t skip = spacing(body + i);
+        if (skip) { i += skip; continue; }
+        while (k && pattern[k].byte != body[i]) k = pattern[k-1].prefix;
+        k += pattern[k].byte == body[i];
+        pattern[slot].offset = i++;
+        if (++slot == n) slot = 0;
+        if (k != n) continue;
+        if (result.start != SIZE_MAX) { result = missing; break; }
+        result.start = pattern[(slot + limits[0]) % n].offset;
+        result.end = pattern[(slot + limits[1] - 1) % n].offset + 1;
+        /* A leading newline may represent the position of a block image. */
+        if (leading <= result.start && !memcmp(text + result.start - leading, quote, leading))
+            result.start -= leading;
+        size_t trailing = strlen(quote + quote_limit);
+        if (!strncmp(text + result.end, quote + quote_limit, trailing)) result.end += trailing;
+        k = pattern[k-1].prefix;
+    }
+done:
+    free(pattern);
+    return result;
+}
+
 typedef struct { size_t start, end, first, last; } edit;
 typedef struct { size_t first, count; } stage;
 struct kl_text_projection {

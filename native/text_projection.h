@@ -13,6 +13,12 @@ typedef struct {
     uint64_t hash;
 } kl_text_view;
 
+/* Original UTF-8 offsets after a chapter has been reflowed. A missing or
+   ambiguous passage has start == SIZE_MAX. Context is excluded from the span. */
+typedef struct { size_t start, end; } kl_passage;
+kl_passage kl_text_find_passage(const char *text, const char *before, const char *quote,
+                                const char *after, size_t min_bytes);
+
 /* A chapter retains both its original text and a projection while it is open. */
 kl_text_projection *kl_text_projection_load(const kl_worker *worker, const char *original, size_t length,
                                             const char **display, size_t *display_length);

@@ -174,7 +174,7 @@ async fn source_names(core: &ReaderCore) -> Result<BTreeMap<String, String>> {
 
 async fn resolve_list_book(core: &ReaderCore, book: &Book) -> Option<BookBinding> {
     timeout(Duration::from_secs(3), async {
-        let result = search_hits(core, None, &book.name, 1, None, 0).await.ok()?;
+        let result = search_hits(core, None, &book.name, 1, None, Default::default()).await.ok()?;
         // Avoid silently selecting a different edition when more than one source matches.
         let mut hits = result["books"].as_array()?.iter().filter(|hit|
             hit["name"].as_str() == Some(&book.name) && hit["author"].as_str() == Some(&book.author));

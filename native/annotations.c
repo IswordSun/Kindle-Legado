@@ -195,11 +195,6 @@ static int save(kl_annotations *marks) {
     return write_marks(marks, 0);
 }
 
-static size_t unique_offset(const char *text, const char *needle) {
-    const char *match = strstr(text, needle);
-    return match && !strstr(match + 1, needle) ? (size_t)(match - text) : SIZE_MAX;
-}
-
 static int original_match(const kl_annotation *mark, kl_text_view original, size_t length) {
     return mark->document == original.hash &&
            kl_core_utf8_boundary(original.text, original.length, mark->start) &&
@@ -218,42 +213,38 @@ static void capture_anchor(kl_annotation *mark, kl_text_view original, size_t le
     memcpy(mark->after, original.text + end, last - end);
     mark->after[last - end] = '\0';
     mark->contextual = 1;
-    mark->unique_quote = length && unique_offset(original.text, mark->quote) == mark->start;
+    mark->unique_quote = length && kl_text_find_passage(original.text, "", mark->quote, "", 1).start != SIZE_MAX;
 }
 
-static size_t locate_context(const kl_annotation *mark, const char *text) {
-    char needle[2 * KL_ANNOTATION_CONTEXT + KL_ANNOTATION_QUOTE];
-    size_t before = strlen(mark->before), after = strlen(mark->after);
-    snprintf(needle, sizeof(needle), "%s%s%s", mark->before, mark->quote, mark->after);
-    size_t full = unique_offset(text, needle);
-    if (full != SIZE_MAX) return full + before;
+static kl_passage locate_context(const kl_annotation *mark, const char *text) {
+    const kl_passage missing = {SIZE_MAX, SIZE_MAX};
+    if (!mark->quote[0]) return missing;
+    if (!mark->contextual) return kl_text_find_passage(text, "", mark->quote, "", 1);
 
-    size_t left = SIZE_MAX, right = SIZE_MAX;
-    if (before >= MIN_CONTEXT_SIDE) {
-        needle[before + strlen(mark->quote)] = '\0';
-        left = unique_offset(text, needle);
-        if (left != SIZE_MAX) left += before;
-    }
-    if (after >= MIN_CONTEXT_SIDE) {
-        snprintf(needle, sizeof(needle), "%s%s", mark->quote, mark->after);
-        right = unique_offset(text, needle);
-    }
-    if (left != SIZE_MAX && right != SIZE_MAX && left != right) return SIZE_MAX;
-    if (left != SIZE_MAX) return left;
-    if (right != SIZE_MAX) return right;
-    return mark->unique_quote ? unique_offset(text, mark->quote) : SIZE_MAX;
+    kl_passage full = kl_text_find_passage(text, mark->before, mark->quote, mark->after, 1);
+    if (full.start != SIZE_MAX) return full;
+    kl_passage left = missing, right = missing;
+    if (strlen(mark->before) >= MIN_CONTEXT_SIDE)
+        left = kl_text_find_passage(text, mark->before, mark->quote, "", 1);
+    if (strlen(mark->after) >= MIN_CONTEXT_SIDE)
+        right = kl_text_find_passage(text, "", mark->quote, mark->after, 1);
+    if (left.start != SIZE_MAX && right.start != SIZE_MAX && left.start != right.start) return missing;
+    if (left.start != SIZE_MAX) return left;
+    if (right.start != SIZE_MAX) return right;
+    return mark->unique_quote ? kl_text_find_passage(text, "", mark->quote, "", 1) : missing;
 }
 
-static size_t original_offset(const kl_annotation *mark, kl_text_view original) {
-    size_t length = strlen(mark->quote);
-    if (original_match(mark, original, length)) return mark->start;
-    if (!length) return SIZE_MAX;
-    return mark->contextual ? locate_context(mark, original.text) : unique_offset(original.text, mark->quote);
+static kl_passage original_range(const kl_annotation *mark, kl_text_view original) {
+    if (original_match(mark, original, strlen(mark->quote)))
+        return (kl_passage){mark->start, mark->end};
+    if (original.hash && mark->resolved_document == original.hash)
+        return (kl_passage){mark->resolved_start, mark->resolved_end};
+    return locate_context(mark, original.text);
 }
 
 int kl_annotation_resolve(const kl_annotation *mark, const kl_core_reader *reader, size_t *offset) {
     if (!reader->text || !reader->layout.page_count) return -1;
-    size_t start = original_offset(mark, kl_reader_original(reader));
+    size_t start = original_range(mark, kl_reader_original(reader)).start;
     *offset = mark->start == mark->end ? kl_text_to_display_anchor(reader, start)
                                        : kl_text_to_display(reader, start, KL_TEXT_START);
     return *offset == SIZE_MAX ? -1 : 0;
@@ -264,13 +255,23 @@ static int matches(const kl_annotation *entry, const char *chapter) {
 }
 
 void kl_annotations_capture_anchors(kl_annotations *marks, const kl_core_reader *reader, const char *chapter) {
-    if (!marks->writable || !marks->count || !reader->text) return;
+    if (!marks->count || !reader->text) return;
     unsigned char captured[KL_MARK_LIMIT] = {0};
     int changed = 0;
     kl_text_view original = kl_reader_original(reader);
     for (size_t i = 0; i < marks->count; i++) {
         kl_annotation *entry = &marks->entries[i];
-        if (entry->contextual || !matches(entry, chapter)) continue;
+        if (!matches(entry, chapter)) continue;
+        if (entry->document != original.hash) {
+            /* Resolve once per revision, including failures. Page turns and
+               touch hit testing must not re-scan a whole chapter per mark. */
+            kl_passage range = original_range(entry, original);
+            entry->resolved_document = original.hash;
+            entry->resolved_start = range.start;
+            entry->resolved_end = range.end;
+            continue;
+        }
+        if (!marks->writable || entry->contextual) continue;
         size_t length = strlen(entry->quote);
         if (!length || !original_match(entry, original, length)) continue;
         capture_anchor(entry, original, length);
@@ -353,8 +354,9 @@ static int add_entry(kl_annotations *marks, kl_core_reader *reader, const char *
         end - start >= KL_ANNOTATION_QUOTE) return -1;
     for (size_t i = 0; start < end && i < marks->count; i++) {
         kl_annotation *entry = &marks->entries[i];
-        if (!matches(entry, chapter) || entry->end - entry->start != end - start ||
-            original_offset(entry, original) != start) continue;
+        if (!matches(entry, chapter) || entry->start == entry->end) continue;
+        kl_passage existing = original_range(entry, original);
+        if (existing.start != start || existing.end != end) continue;
         return note ? set_note(marks, entry, note) : 0;
     }
     if (reserve_entry(marks)) return -1;
@@ -391,10 +393,10 @@ static int visible_range(const kl_annotation *entry, kl_core_reader *reader, con
                          kl_core_selection *range) {
     if (entry->start == entry->end || !matches(entry, chapter)) return 0;
     kl_text_view original = kl_reader_original(reader);
-    size_t offset = original_offset(entry, original), length = entry->end - entry->start;
-    if (offset == SIZE_MAX || length > original.length - offset) return 0;
-    size_t start = kl_text_to_display(reader, offset, KL_TEXT_START);
-    size_t end = kl_text_to_display(reader, offset + length, KL_TEXT_END);
+    kl_passage hit = original_range(entry, original);
+    if (hit.start == SIZE_MAX || hit.end > original.length) return 0;
+    size_t start = kl_text_to_display(reader, hit.start, KL_TEXT_START);
+    size_t end = kl_text_to_display(reader, hit.end, KL_TEXT_END);
     if (start == SIZE_MAX || end == SIZE_MAX || start >= end) return 0;
     *range = (kl_core_selection){start, end, reader->page, reader->document_hash, 1};
     const kl_core_text_page *page = &reader->layout.pages[reader->page];

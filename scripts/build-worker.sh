@@ -129,6 +129,7 @@ cp "$root/engine/script_cache.rs" "$checkout/crates/reader-core/src/kindle_scrip
 cp "$root/engine/rule_variables.rs" "$checkout/crates/reader-core/src/parser/kindle_rule_variables.rs"
 cp "$root/engine/list_rules.rs" "$checkout/crates/reader-core/src/parser/kindle_list_rules.rs"
 cp "$root/engine/catalog_update.rs" "$checkout/crates/reader-core/src/service/kindle_catalog_update.rs"
+cp "$root/engine/chapter_boundaries.rs" "$checkout/crates/reader-core/src/service/kindle_chapter_boundaries.rs"
 cp "$root/engine/script_selectors.rs" "$checkout/crates/reader-core/src/parser/kindle_script_selectors.rs"
 cp "$root/engine/jsoup.rs" "$checkout/crates/reader-core/src/parser/kindle_jsoup.rs"
 cp "$root/engine/script_selectors.js" "$checkout/crates/reader-core/src/parser/kindle_script_selectors.js"

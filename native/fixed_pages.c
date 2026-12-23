@@ -184,7 +184,7 @@ static void save(const kl_fixed_book *book, size_t page, int finished) {
     kl_core_reader location = {.px = 42,
         .document_hash = kl_core_reader_text_hash(book->book->toc_url, strlen(book->book->toc_url))};
     const char *end = book->book->chapters[book->book->linear_count - 1].url;
-    (void)kl_book_save(book->book, page, &location, book->position, finished ? end : book->finished_chapter);
+    (void)kl_book_save(book->book, page, &location, book->position, finished ? end : book->finished_chapter, NULL);
 }
 
 static void log_page(const kl_book *book, size_t index) {

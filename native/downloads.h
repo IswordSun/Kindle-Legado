@@ -12,6 +12,9 @@ typedef enum {
     KL_DOWNLOAD_CANCELLED, KL_DOWNLOAD_FAILED, KL_DOWNLOAD_COMPLETE
 } kl_download_state;
 
+enum { KL_DOWNLOAD_NO_SPACE = -2 };
+#define KL_DOWNLOAD_SPACE_NOTICE "空间不足，清理后重试"
+
 typedef struct {
     char id[33], binding[33];
     char *title, *source, *url, *toc, *author;
@@ -23,13 +26,19 @@ typedef struct {
     kl_download_state state;
     char error[48];
     time_t retry_at;
-    int verify, window_covers_book;
+    int verify, updates, covers_book;
 } kl_download_task;
+
+static inline int kl_download_partial(const kl_download_task *task) {
+    return task->window || task->updates;
+}
 
 typedef struct {
     const char *program, *state, *progress;
     kl_download_task *tasks;
     size_t count, capacity, active, next_order;
+    size_t update_index; /* Actual chapter in a non-contiguous update run. */
+    size_t inspected, checking; /* Count in this selection, never a TOC index. */
     kl_book book;
     kl_worker worker;
     struct kl_source_wait *waits;
@@ -41,6 +50,7 @@ kl_download_task *kl_download_track(kl_downloads *queue, kl_download_ref book, i
 int kl_download_start(kl_downloads *queue, kl_download_task *task);
 /* Explicit new request from details. Zero chapters selects the entire book. */
 int kl_download_prepare(kl_downloads *queue, kl_download_task *task, size_t chapters);
+int kl_download_updates(kl_downloads *queue, kl_download_task *task);
 int kl_download_saved(const kl_download_task *task);
 void kl_download_confirm_coverage(kl_downloads *queue, kl_download_task *task, int complete);
 void kl_download_cancel(kl_downloads *queue, kl_download_task *task);

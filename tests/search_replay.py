@@ -1,6 +1,10 @@
 """Verify search across enabled sources with both slow and failed responses."""
 
 import argparse
+import json
+import select
+import subprocess
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
@@ -19,7 +23,12 @@ class SearchHandler(ReplayHandler):
         with self.server.changed:
             self.server.visits[path] += 1
             self.server.changed.notify_all()
-        if path.startswith("/slow/"):
+        if path == "/late/search":
+            self.server.release_slow.wait(timeout=20)
+            self.path = self.path.replace("/late/", "/html/")
+            with suppress(BrokenPipeError, ConnectionResetError):
+                super().do_GET()
+        elif path.startswith("/slow/"):
             self.server.release_slow.wait(timeout=30)
             with suppress(BrokenPipeError, ConnectionResetError):
                 self.send_error(503)
@@ -40,8 +49,8 @@ class SearchHandler(ReplayHandler):
 
 
 @contextmanager
-def search_server(host="127.0.0.1"):
-    with ThreadingHTTPServer((host, 0), SearchHandler) as server:
+def search_server(host="127.0.0.1", handler=SearchHandler):
+    with ThreadingHTTPServer((host, 0), handler) as server:
         server.visits = Counter()
         server.changed = Condition()
         server.release_slow = Event()
@@ -62,6 +71,43 @@ def all_sources(origin):
              searchUrl=html["searchUrl"].replace("/html/search", f"/{path}/search"))
         for path, name in [("slow", "慢响应源"), ("limited", "限流源"), ("login", "需登录源"), ("disabled", "停用源")]
     ]
+
+
+def preview_sources(origin):
+    html, api, _, limited, login, _ = all_sources(origin)
+    late = dict(html, bookSourceUrl=f"{origin}/late", bookSourceName="A 稍后返回",
+                searchUrl=html["searchUrl"].replace("/html/search", "/late/search"))
+    return [html, api, late, limited, login]
+
+
+def verify_preview(command, origin, server):
+    files = request(command, "import", sources=preview_sources(origin))["result"]["files"]
+    query = dict(op="search_sources", key=KEYWORD, page=1, preview=True)
+    start = time.monotonic()
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as job:
+        try:
+            job.stdin.write(json.dumps(query).encode())
+            job.stdin.close()
+            assert select.select([job.stdout], [], [], 5)[0], "fast results blocked by slow source"
+            early = json.loads(job.stdout.readline())["result"]
+            elapsed = time.monotonic() - start
+            assert early.get("preview") and job.poll() is None, early
+            assert [hit["source"] for hit in early["books"]] == files[:2], early
+            server.release_slow.set()
+            assert job.wait(timeout=10) == 0
+            final = json.loads(job.stdout.read())["result"]
+        finally:
+            if job.poll() is None:
+                job.kill()
+    assert final["books"][1:] == early["books"] and final["books"][0]["source"] == files[2], final
+    assert final["successful"] == 3 and final["loginRequired"] == final["rateLimited"] == 1
+    assert server.visits == Counter(f"/{key}/search" for key in ("late", "html", "json", "login", "limited"))
+    print(f"First results in {elapsed:.3f}s with a slow source still waiting, one request per source")
+    # Single-source and empty searches always use a single final JSON reply.
+    scoped = request(command, **query, source=files[0])["result"]
+    assert scoped["books"] == early["books"][:1] and "preview" not in scoped
+    empty = request(command, **dict(query, page=2))["result"]
+    assert empty["books"] == [] and "preview" not in empty
 
 
 def verify(command, origin, server):
@@ -132,6 +178,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("worker", type=Path)
     args = parser.parse_args()
+    with TemporaryDirectory(prefix="kindle-legado-preview-") as state, search_server() as server:
+        verify_preview([str(args.worker.resolve()), state], f"http://127.0.0.1:{server.server_port}", server)
     with TemporaryDirectory(prefix="kindle-legado-search-") as state, search_server() as server:
         verify([str(args.worker.resolve()), state], f"http://127.0.0.1:{server.server_port}", server)
     with TemporaryDirectory(prefix="kindle-legado-search-resume-") as state, search_server() as server:

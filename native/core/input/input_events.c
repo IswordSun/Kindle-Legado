@@ -106,6 +106,23 @@ static int type_a(kl_core_input *in,kl_core_raw_event raw,kl_core_event *ev){
     }
     return 2; /* A complete unambiguous frame uses the common coordinate path. */
 }
+void kl_core_input_axis(kl_core_input *in, uint16_t code, int value) {
+    if (in->touch_protocol) {
+        if (in->touch_protocol == 3) return; /* Type A supplies complete frames. */
+        if (code == (in->touch_protocol == 1 ? KL_CORE_ABS_X : KL_CORE_MT_X)) in->slots[0].x = value;
+        if (code == (in->touch_protocol == 1 ? KL_CORE_ABS_Y : KL_CORE_MT_Y)) in->slots[0].y = value;
+    } else if (code == KL_CORE_MT_SLOT) {
+        in->current_slot = value;
+    } else if (in->current_slot >= 0 && in->current_slot < 4) {
+        /* The legacy adapter invalidates dormant axes with -1. Never turn
+           that out-of-range value into a tap at the edge of the screen. */
+        if (code == KL_CORE_MT_X)
+            in->slots[in->current_slot].x = value == -1 && in->touch_min_x >= 0 ? KL_CORE_INPUT_AXIS_UNKNOWN : value;
+        if (code == KL_CORE_MT_Y)
+            in->slots[in->current_slot].y = value == -1 && in->touch_min_y >= 0 ? KL_CORE_INPUT_AXIS_UNKNOWN : value;
+    }
+}
+
 static int touch(kl_core_input *in, kl_core_raw_event raw, kl_core_event *ev) {
     if (raw.type == KL_CORE_RAW_SYN && raw.code == KL_CORE_SYN_DROPPED) {
         in->sync_lost = 1;
@@ -116,18 +133,9 @@ static int touch(kl_core_input *in, kl_core_raw_event raw, kl_core_event *ev) {
         in->slots[0].tracking_id=raw.value?0:-1;
     }
     if (raw.type == KL_CORE_RAW_ABS) {
-        if(in->touch_protocol){
-            if(raw.code==(in->touch_protocol==1?KL_CORE_ABS_X:KL_CORE_MT_X))in->slots[0].x=raw.value;
-            if(raw.code==(in->touch_protocol==1?KL_CORE_ABS_Y:KL_CORE_MT_Y))in->slots[0].y=raw.value;
-        } else
-        if (raw.code == KL_CORE_MT_SLOT) {
-            in->current_slot = raw.value;
-        } else if (in->current_slot >= 0 && in->current_slot < 4) {
-            int slot = in->current_slot;
-            if (raw.code == KL_CORE_MT_X) in->slots[slot].x = raw.value;
-            if (raw.code == KL_CORE_MT_Y) in->slots[slot].y = raw.value;
-            if (raw.code == KL_CORE_MT_TRACKING_ID) in->slots[slot].tracking_id = raw.value;
-        }
+        kl_core_input_axis(in, raw.code, raw.value);
+        if (!in->touch_protocol && raw.code == KL_CORE_MT_TRACKING_ID && in->current_slot >= 0 && in->current_slot < 4)
+            in->slots[in->current_slot].tracking_id = raw.value;
     }
     if (raw.type != KL_CORE_RAW_SYN || raw.code != KL_CORE_SYN_REPORT) return 0;
 
@@ -161,6 +169,12 @@ static int touch(kl_core_input *in, kl_core_raw_event raw, kl_core_event *ev) {
         in->is_down = 0; in->primary_slot = in->tracking_id = -1;
         ev->type = KL_CORE_EV_TOUCH_UP;
         ev->x = in->last_x; ev->y = in->last_y;
+        return 1;
+    }
+    if (in->is_down && !slot_has_position(in, slot)) {
+        in->slots[slot].tracking_id = -1;
+        in->is_down = 0; in->primary_slot = in->tracking_id = -1;
+        ev->type = KL_CORE_EV_TOUCH_CANCEL;
         return 1;
     }
     if (!in->is_down) {

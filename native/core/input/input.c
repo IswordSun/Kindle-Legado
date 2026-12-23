@@ -33,7 +33,45 @@ static uint64_t event_time(const struct input_event *event,int monotonic) {
     return (uint64_t)seconds*1000u+(uint64_t)micros/1000u;
 }
 
-static void restore_touch_slot_axes(kl_core_input *in) {
+#if defined(KL_DEVICE) && !defined(KL_CORE_KOBO_SAGE)
+/* Older Type B kernels suppress unchanged coordinates but provide no slot
+   snapshot. Only on exclusive open, invalidate idle slots so the next real
+   touch supplies both axes. Never send a key or tracking ID. */
+static void reset_idle_axes(kl_core_input *in, const struct input_absinfo *slot) {
+    enum { count = sizeof(in->slots) / sizeof(in->slots[0]) };
+    if (slot->minimum != 0 || slot->value < 0 || slot->value > slot->maximum ||
+        slot->value >= count || in->touch_min_x < 0 || in->touch_min_y < 0) return;
+    unsigned long caps[KL_CORE_BITS(KEY_MAX)] = {0}, keys[KL_CORE_BITS(KEY_MAX)] = {0};
+    if (ioctl(in->fd_touch, EVIOCGBIT(EV_KEY, sizeof(caps)), caps) < 0 ||
+        !kl_core_has_bit(caps, BTN_TOUCH)) return;
+
+    /* Finish on the kernel's current slot. Keep the discovery
+       descriptor read-only and close the optional writer immediately. */
+    struct input_event frame[count * 3 + 1] = {0};
+    int n = 0, slots = slot->maximum < count ? slot->maximum + 1 : count;
+    for (int i = 1; i <= slots; ++i) {
+        int index = (slot->value + i) % slots;
+        frame[n++] = (struct input_event){.type=EV_ABS, .code=ABS_MT_SLOT, .value=index};
+        frame[n++] = (struct input_event){.type=EV_ABS, .code=ABS_MT_POSITION_X, .value=-1};
+        frame[n++] = (struct input_event){.type=EV_ABS, .code=ABS_MT_POSITION_Y, .value=-1};
+    }
+    frame[n++] = (struct input_event){.type=EV_SYN, .code=SYN_REPORT};
+    char path[48];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", in->fd_touch);
+    int writer = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (writer < 0) return;
+    struct pollfd queued = {in->fd_touch, POLLIN, 0};
+    unsigned long idle[KL_CORE_BITS(KEY_MAX)] = {0};
+    if (ioctl(in->fd_touch, EVIOCGKEY(sizeof(keys)), keys) >= 0 &&
+        !memcmp(keys, idle, sizeof(keys)) && poll(&queued, 1, 0) == 0) {
+        ssize_t bytes = write(writer, frame, (size_t)n * sizeof(frame[0]));
+        if (bytes > 0 && (size_t)bytes != (size_t)n * sizeof(frame[0])) in->sync_lost = 1;
+    }
+    close(writer);
+}
+#endif
+
+static void restore_touch_slot_axes(kl_core_input *in, int opening) {
     if(in->fd_touch<0||in->touch_protocol!=0)return;
     enum { count=sizeof(in->slots)/sizeof(in->slots[0]) };
     int32_t x[count+1]={ABS_MT_POSITION_X},y[count+1]={ABS_MT_POSITION_Y};
@@ -44,16 +82,24 @@ static void restore_touch_slot_axes(kl_core_input *in) {
     /* Evdev only queues changed axes. A new tracking ID may arrive without
        coordinates or a slot number. Read positions without adopting contacts
        that were already down before the grab or the discard. */
-    if(ioctl(in->fd_touch,EVIOCGMTSLOTS(sizeof(x)),x)==0&&
-       ioctl(in->fd_touch,EVIOCGMTSLOTS(sizeof(y)),y)==0){
+    int snapshot = ioctl(in->fd_touch, EVIOCGMTSLOTS(sizeof(x)), x);
+    int unsupported = snapshot < 0 && (errno == EINVAL || errno == ENOTTY);
+    if(snapshot==0 && ioctl(in->fd_touch,EVIOCGMTSLOTS(sizeof(y)),y)==0){
         for(unsigned i=0;i<count;i++){
             in->slots[i].x=x[i+1];
             in->slots[i].y=y[i+1];
         }
     }
     struct input_absinfo slot;
-    if(ioctl(in->fd_touch,EVIOCGABS(ABS_MT_SLOT),&slot)==0)
+    if(ioctl(in->fd_touch,EVIOCGABS(ABS_MT_SLOT),&slot)==0) {
         in->current_slot=slot.value;
+#if defined(KL_DEVICE) && !defined(KL_CORE_KOBO_SAGE)
+        if (opening && unsupported) reset_idle_axes(in, &slot);
+#else
+        (void)opening;
+        (void)unsupported;
+#endif
+    }
 }
 
 int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
@@ -94,7 +140,11 @@ int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
             in->slots[i].y = KL_CORE_INPUT_AXIS_UNKNOWN;
         }
     }
-    restore_touch_slot_axes(in);
+    if (in->touch_protocol == 1) {
+        in->slots[0].x = x.value;
+        in->slots[0].y = y.value;
+    }
+    restore_touch_slot_axes(in, 1);
     int clock_id=CLOCK_MONOTONIC;
     int clock_fds[]={in->fd_touch,in->fd_keys,in->fd_power,in->fd_orientation};
     for(unsigned i=0;i<4;i++)if(clock_fds[i]>=0 && ioctl(clock_fds[i],EVIOCSCLOCKID,&clock_id)==0)
@@ -122,7 +172,16 @@ void kl_core_input_close(kl_core_input *in) {
 
 void kl_core_input_discard(kl_core_input *in) {
     if(!in)return;int fds[]={in->fd_touch,in->fd_keys,in->fd_power};struct input_event raw[16];
-    int overflow=0;
+    int overflow=in->sync_lost;
+    /* Only drop contacts. Evdev may omit any unchanged axis next time,
+       including one held in an unread tail of the current batch. */
+    if (in->pending_touch) {
+        for (int k = in->pending_index; k < in->pending_count; k++) {
+            kl_core_raw_event e = in->pending[k];
+            if (e.type == EV_ABS) kl_core_input_axis(in, e.code, e.value);
+            if (e.type == EV_SYN && e.code == SYN_DROPPED) overflow = 1;
+        }
+    }
 #ifdef KL_CORE_KOBO_SAGE
     int kobo_direction=-1;
     kl_core_event kobo_cover=in->cover_pending;int have_kobo_cover=in->cover_pending_valid;
@@ -144,6 +203,18 @@ void kl_core_input_discard(kl_core_input *in) {
         unsigned batch=0;
         for(;batch<64;batch++){
             ssize_t bytes=read(fds[i],raw,sizeof(raw));if(bytes<=0)break;
+            if (fds[i] == in->fd_touch) {
+                if (bytes % sizeof(raw[0])) { overflow = 1; break; }
+                for (size_t k = 0; k < (size_t)bytes / sizeof(raw[0]); k++) {
+                    if (raw[k].type == EV_SYN && raw[k].code == SYN_DROPPED) overflow = 1;
+                    if (raw[k].type != EV_ABS) continue;
+                    uint16_t code = raw[k].code;
+#ifdef KL_CORE_KOBO_SAGE
+                    code = kl_core_kobo_touch_axis(code);
+#endif
+                    kl_core_input_axis(in, code, raw[k].value);
+                }
+            }
 #ifdef KL_CORE_KOBO_SAGE
             if(in->orientation_kind==3&&fds[i]==in->fd_keys){
                 if(bytes%sizeof(raw[0])){overflow=1;break;}
@@ -166,12 +237,12 @@ void kl_core_input_discard(kl_core_input *in) {
     if(kobo_direction>=0){in->orientation_value=kobo_direction;in->orientation_pending=1;}
     in->cover_pending=kobo_cover;in->cover_pending_valid=have_kobo_cover;
 #endif
-    in->lookahead_result=0;memset(&in->lookahead,0,sizeof(in->lookahead));in->sync_lost=overflow;in->current_slot=0;
+    in->lookahead_result=0;memset(&in->lookahead,0,sizeof(in->lookahead));in->sync_lost=overflow;
     in->primary_slot=in->tracking_id=-1;in->is_down=0;in->pinch_active=0;
     memset(&in->type_a,0,sizeof(in->type_a));
     if(in->touch_protocol==3){in->type_a.touch=-1;in->type_a.blocked=in->type_a.await_fresh=1;}
     for(unsigned i=0;i<4;i++)in->slots[i].tracking_id=-1;
-    restore_touch_slot_axes(in);
+    restore_touch_slot_axes(in, 0);
 }
 int kl_core_input_recover(kl_core_input *in) {
     if(!in||!in->sync_lost)return -1;
