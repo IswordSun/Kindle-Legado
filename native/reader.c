@@ -2698,6 +2698,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
     if (kl_core_eink_reading_mode(display, 0, 0) ||
         kl_core_eink_clean_interval(display, kl_core_reader_refresh_pages(&reader->style)) ||
         paint(app, display, from_shelf, view, PAINT_SCENE)) return -1;
+    if (!from_shelf) kl_confirm_app_update();
     enum { SELECT_HOLD_MS = 500, SELECT_EDGE_MS = 850 };
     int touched = 0;
     selection_gesture selection = {0};

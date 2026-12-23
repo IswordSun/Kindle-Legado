@@ -44,6 +44,8 @@ mod fixed_epub;
 mod source_tools;
 #[path = "kindle_maintenance.rs"]
 mod maintenance;
+#[path = "kindle_app_update.rs"]
+mod app_update;
 #[path = "kindle_dictionaries.rs"]
 mod dictionaries;
 #[path = "kindle_upload.rs"]
@@ -142,6 +144,7 @@ enum Request {
     UpdateSettings { hours: Option<u64>, remove: Option<String> },
     UpdateTick { subscription: Option<String> },
     Storage { action: String },
+    AppUpdate { #[serde(default)] install: Option<String> },
     Dictionary { action: String, id: Option<String> },
     ImportLocalBooks { inbox: PathBuf },
     UploadBooks { address: Ipv4Addr, netmask: Option<Ipv4Addr> },
@@ -1738,7 +1741,7 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             source_tools::edit(core, state, &source, revision, field, value).await,
         Request::UpdateSettings { hours, remove } => source_tools::settings(state, hours, remove),
         Request::UpdateTick { subscription } => source_tools::tick(core, state, subscription).await,
-        Request::Storage { .. } | Request::Dictionary { .. } | Request::ResumeWebdavBook { .. } => unreachable!(),
+        Request::AppUpdate { .. } | Request::Storage { .. } | Request::Dictionary { .. } | Request::ResumeWebdavBook { .. } => unreachable!(),
         Request::Sources => {
             let list = core.list_sources().await?;
             let sources: Vec<_> = list.into_iter().filter(|item| json_source_name(&item.file_name).is_ok())
@@ -2080,6 +2083,9 @@ async fn run() -> Result<Value, Box<dyn Error>> {
         return maintenance::run(&state, &action);
     }
     guard.try_lock_shared()?;
+    if let Request::AppUpdate { install } = request {
+        return app_update::run(&state, install.as_deref()).await;
+    }
     if let Request::Dictionary { action, id } = request {
         return dictionaries::run(&state, &action, id);
     }

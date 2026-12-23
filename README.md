@@ -6,7 +6,7 @@
 
 **安装前**请确认 Kindle 已越狱，并已安装 KUAL 或 SH_Integration / Scriptlets 文档启动器。
 
-[安装与更新](release/INSTALL.md) · [支持的格式](release/INSTALL.md#本地书格式与大小) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [源码构建](release/SOURCE.md)
+[安装与更新](release/INSTALL.md) · [在线升级](release/ONLINE-UPDATE.md) · [支持的格式](release/INSTALL.md#本地书格式与大小) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [源码构建](release/SOURCE.md)
 
 ## 界面预览
 

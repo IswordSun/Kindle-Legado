@@ -320,6 +320,78 @@ discard_interrupted_writes() (
 
 recovering=0
 if [ -f "$GUARD/pending" ] || [ -d "$PRIVATE/runs/active" ]; then recovering=1; fi
+
+# Application update transaction. The launcher owns FD 9 and the stock UI is
+# still active. Never swap a running session's recovery tools.
+apply_upgrade() (
+    cd "$update/ready" || exit 1
+    [ ! -L "$update/ready" ] && [ -s "$PRIVATE/update.ready" ] || exit 1
+    # Reject added files as well as modified ones, including USB-side links.
+    [ -z "$(find . ! -type d ! -type f -print)" ] || exit 1
+    count=$(find . -type f | wc -l)
+    [ "$((count + 1))" -eq "$(wc -l < "$PRIVATE/update.ready")" ] || exit 1
+    sha256sum -c "$PRIVATE/update.ready" >/dev/null || exit 1
+    /bin/sh -n start.sh && /bin/sh -n preflight.sh || exit 1
+    mkdir "$previous" && cp "$ROOT/start.sh" "$previous/start.sh" || exit 1
+    mv "$PRIVATE/update.ready" "$PRIVATE/update.applying" && sync || exit 1
+    for part in bin assets licenses preflight.sh VERSION; do
+        mv "$ROOT/$part" "$previous/$part" && mv "$part" "$ROOT/$part" || exit 1
+    done
+    # The entry point must always exist, even between two system calls.
+    mv -f start.sh "$ROOT/start.sh" && sync &&
+        mv "$PRIVATE/update.applying" "$PRIVATE/update.testing" && sync
+)
+
+restore_upgrade() (
+    [ -d "$previous" ] && [ ! -L "$previous" ] || exit 1
+    for part in bin assets licenses preflight.sh VERSION; do
+        if [ -e "$previous/$part" ]; then
+            rm -rf "$ROOT/$part" && mv "$previous/$part" "$ROOT/$part" || exit 1
+        fi
+    done
+    if [ -f "$previous/start.sh" ]; then
+        mv -f "$previous/start.sh" "$ROOT/start.sh" || exit 1
+    fi
+    sync && rm -f "$PRIVATE/update.testing" "$PRIVATE/update.applying" &&
+        rm -rf "$previous" "$update/ready" && sync
+)
+
+update="$ROOT/.app-update"
+previous="$update/previous"
+if [ -z "${1:-}" ] && [ "$recovering" = 0 ] && [ ! -L "$update" ] && [ -d "$update" ]; then
+    if [ "${KL_UPDATE_TRIAL:-}" = 1 ]; then
+        : # Re-entered through the new start.sh, with the same session lock.
+    elif [ -e "$PRIVATE/update.testing" ] || [ -e "$PRIVATE/update.applying" ]; then
+        restore_upgrade || fail 'cannot restore previous application'
+        export KL_UPDATE_FAILED=1
+        echo 'Kindle-Legado: previous version restored' >> "$PRIVATE/launch.log"
+        export KL_DOCUMENT_LAUNCH=resume
+        exec /bin/sh "$ROOT/start.sh"
+    else
+        # A successful first frame retires the previous installation.
+        rm -rf "$previous" && rm -f "$PRIVATE/update.passed"
+        if [ -f "$PRIVATE/update.ready" ]; then
+            if [ "$(sh "$ROOT/bin/usb-state.sh" --storage-safe)" = 0 ]; then
+                if apply_upgrade >> "$PRIVATE/launch.log" 2>&1; then
+                    export KL_DOCUMENT_LAUNCH=resume KL_UPDATE_TRIAL=1
+                    exec /bin/sh "$ROOT/start.sh"
+                fi
+                if [ -e "$PRIVATE/update.applying" ] || [ -e "$PRIVATE/update.testing" ]; then
+                    restore_upgrade || fail 'incomplete application update'
+                fi
+                export KL_UPDATE_FAILED=1
+                echo 'Kindle-Legado: update rejected' >> "$PRIVATE/launch.log"
+                rm -f "$PRIVATE/update.ready"
+                rm -rf "$update/ready" "$previous"
+            fi
+        else
+            rm -rf "$update/ready"
+            rmdir "$update" 2>/dev/null || :
+        fi
+    fi
+fi
+# End application update transaction.
+
 if [ "$recovering" = 0 ] || [ ! -x "$bin/framework-session" ]; then
     # USB user storage can be mounted noexec. Stage only the selected ABI and
     # its helpers on executable storage. Fonts and inbox files stay on USB.
@@ -401,6 +473,10 @@ if [ "${1:-}" = --recover ]; then
 fi
 if [ "$recovering" = 1 ]; then
     sh "$RUNTIME/bin/kindle-session.sh" --recover || fail 'previous session has not recovered'
+    if [ -d "$update" ] && [ ! -f "$GUARD/pending" ] && [ ! -d "$PRIVATE/runs/active" ]; then
+        export KL_DOCUMENT_LAUNCH=resume
+        exec /bin/sh "$ROOT/start.sh" "$@"
+    fi
     stage_runtime || fail 'cannot prepare the current native runtime'
 fi
 sh "$RUNTIME/preflight.sh" >> "$PRIVATE/launch.log" 2>&1 || fail 'launch preflight failed'

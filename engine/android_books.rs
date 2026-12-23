@@ -11,13 +11,13 @@ const MAX_PAGE_SIZE: usize = 32;
 const MAX_DEPTH: usize = 12;
 const MAX_LIST_BYTES: usize = 1024 * 1024;
 
-struct DownloadProgress {
+pub(super) struct DownloadProgress {
     channel: Option<File>,
     last: Option<u8>,
 }
 
 impl DownloadProgress {
-    fn new(enabled: bool) -> Self {
+    pub(super) fn new(enabled: bool) -> Self {
         let channel = if enabled {
             let fd = unsafe { libc::fcntl(3, libc::F_DUPFD_CLOEXEC, 4) };
             (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
@@ -25,7 +25,7 @@ impl DownloadProgress {
         Self { channel, last: None }
     }
 
-    fn report(&mut self, percent: u8) {
+    pub(super) fn report(&mut self, percent: u8) {
         if self.last == Some(percent) { return; }
         self.last = Some(percent);
         if let Some(channel) = &self.channel { let _ = channel.write_at(&[percent], 0); }

@@ -100,6 +100,18 @@ static int suspect_source_failure(const char *code) {
 static int tools_receipt(library *ui, int valid, const char *json, size_t size) {
     library_tools *t = &ui->tools;
     ui->notice = NULL;
+    if (t->job == JOB_UPGRADE) {
+        memset(&t->upgrade, 0, sizeof(t->upgrade));
+        if (valid) {
+            (void)kl_core_json_str(json,size,"result.current",t->upgrade.current,sizeof(t->upgrade.current));
+            (void)kl_core_json_str(json,size,"result.version",t->upgrade.version,sizeof(t->upgrade.version));
+            (void)kl_core_json_str(json,size,"result.status",t->upgrade.status,sizeof(t->upgrade.status));
+            (void)kl_core_json_str(json,size,"result.route",t->upgrade.route,sizeof(t->upgrade.route));
+            (void)kl_core_json_int(json,size,"result.bytes",&t->upgrade.bytes);
+        }
+        cancel(ui);
+        return 1;
+    }
     if (t->job == JOB_DICTIONARY) {
         words_receipt(ui,valid,json,size);
         cancel(ui);
@@ -216,7 +228,7 @@ static void submit_tool(library *ui) {
 static void tools_back(library *ui) {
     library_tools *t = &ui->tools;
     if (ui->pending != IDLE) {
-        if (ui->pending != TOOL_JOB || (t->job != JOB_CHECK && t->job != JOB_READ_RULE)) return;
+        if (ui->pending != TOOL_JOB || (t->job != JOB_CHECK && t->job != JOB_READ_RULE && t->job != JOB_UPGRADE)) return;
         cancel(ui);
     }
     ui->notice = NULL;
@@ -278,7 +290,10 @@ static kl_core_ui_box kind_filter_box(const library *ui, geometry g, link_geomet
     return (kl_core_ui_box){panel.hint.x+i*w,y,w-gap,panel.match.h};
 }
 
+#include "library_upgrade.h"
+
 static int draw_tools(painter *p, geometry g, library *ui) {
+    if (ui->tools.page == APP_UPGRADE) return upgrade_draw(p,g,ui);
     if (ui->tools.page == WORD_TOOLS) return words_draw(p,g,ui);
     const library_tools *t = &ui->tools;
     const char *titles[] = {"","导入与订阅","分组筛选","编辑书源","修改规则","链接导入","添加订阅",
@@ -393,6 +408,13 @@ static void tap_tools(library *ui, geometry g, int x, int y) {
     library_tools *t = &ui->tools;
     link_geometry panel = arrange_link(g);
     if (hit(panel.back,x,y) || (t->page == SOURCE_CHECKS && hit(tool_row(g,1),x,y))) { tools_back(ui); return; }
+    if (t->page == APP_UPGRADE) {
+        if (hit(tool_row(g,5),x,y)) {
+            if (ui->pending != IDLE) tools_back(ui);
+            else upgrade_request(ui, !strcmp(t->upgrade.status, "available"));
+        }
+        return;
+    }
     if (ui->pending != IDLE) return;
     if (t->page == WORD_TOOLS) { words_tap(ui,g,x,y); return; }
     if (editing_tool(t->page)) {

@@ -55,9 +55,9 @@ typedef enum { SHELF_PANEL_CLOSED, SHELF_PANEL_FILTER, SHELF_PANEL_MORE } shelf_
 typedef enum {
     TOOLS_CLOSED, SOURCE_TOOLS, SOURCE_FILTER, SOURCE_FIELDS, SOURCE_EDIT, SOURCE_LINK, SOURCE_SUBSCRIBE,
     SOURCE_KEYWORD, SOURCE_CHECKS, SOURCE_REPORT, SUBSCRIPTIONS, SUBSCRIPTION_ACTIONS, REFRESH_TIMER,
-    STORAGE_HOME, STORAGE_CONFIRM, RESTORED, SOURCE_ASSIGN, WORD_TOOLS
+    STORAGE_HOME, STORAGE_CONFIRM, RESTORED, SOURCE_ASSIGN, WORD_TOOLS, APP_UPGRADE
 } tools_page;
-typedef enum { JOB_SETTINGS, JOB_UPDATE, JOB_READ_RULE, JOB_WRITE_RULE, JOB_CHECK, JOB_STORAGE, JOB_DICTIONARY } tools_job;
+typedef enum { JOB_SETTINGS, JOB_UPDATE, JOB_READ_RULE, JOB_WRITE_RULE, JOB_CHECK, JOB_STORAGE, JOB_DICTIONARY, JOB_UPGRADE } tools_job;
 typedef enum { WORD_HOME, WORD_IMPORT, WORD_INSTALLED, WORD_ACTIONS, WORD_REPLACE, WORD_UNINSTALL,
                WORD_LIST, WORD_CARD, WORD_DELETE } word_screen;
 typedef struct { char name[256], id[65]; int enabled; long entries; } dictionary_row;
@@ -73,6 +73,11 @@ typedef struct {
 } word_tools;
 typedef struct {
     word_tools words;
+    struct {
+        char current[24], version[24], status[24], route[16];
+        long bytes;
+        int progress, downloading;
+    } upgrade;
     tools_page page;
     tools_job job;
     char filter[193], source[256], revision[65], storage[32];
@@ -295,6 +300,7 @@ typedef struct {
     char upload_bind[INET_ADDRSTRLEN], upload_mask[INET_ADDRSTRLEN], upload_url[48], upload_code[9];
     const char *upload_notice;
     kl_shelf_cache *shelf_cache;
+    int shelf_loaded;
     kl_selection *selection;
 } library;
 
@@ -538,8 +544,9 @@ static int cloud_download(operation op) {
 static void enqueue(library *ui, operation op, const char *message, const char *json) {
     cancel(ui);
     struct timespec now;
+    int with_progress = cloud_download(op) || (op == TOOL_JOB && ui->tools.job == JOB_UPGRADE && ui->tools.upgrade.downloading);
     if (clock_gettime(CLOCK_MONOTONIC, &now) ||
-        (cloud_download(op) ? kl_worker_start_sidecar(&ui->worker, ui->program, ui->state, json, strlen(json)) :
+        (with_progress ? kl_worker_start_sidecar(&ui->worker, ui->program, ui->state, json, strlen(json)) :
          kl_worker_start(&ui->worker, ui->program, ui->state, json, strlen(json)))) {
         ui->notice = "任务无法启动";
         return;
@@ -548,7 +555,7 @@ static void enqueue(library *ui, operation op, const char *message, const char *
     ui->removing_from_group = 0;
     ui->deadline = now.tv_sec + (op == SYNC_FILE || op == OPEN_CLOUD || op == ANDROID_BOOKS_IMPORT ? 1860 :
                                 op == IMPORT_LOCAL || op == EXPORT_CACHED_BOOK ||
-                                (op == TOOL_JOB && ui->tools.job == JOB_DICTIONARY) ? 900 :
+                                (op == TOOL_JOB && (ui->tools.job == JOB_DICTIONARY || ui->tools.job == JOB_UPGRADE)) ? 900 :
                                 op == IMPORT || op == DELETE_SOURCES ||
                                 op == SCAN_ART || (op == TOOL_JOB && ui->tools.job == JOB_WRITE_RULE) ? 300 : op == SYNC ? 180 :
                                 30);
@@ -704,7 +711,8 @@ static void open_tab(library *ui, library_tab tab) {
             ui->notice = NULL;
         }
         ui->settings_page = APP_SETTINGS;
-        ui->settings_notice = NULL;
+        ui->settings_notice = getenv("KL_UPDATE_FAILED") ? "上次升级未完成，已保留原版本" : NULL;
+        unsetenv("KL_UPDATE_FAILED");
         return;
     }
     if (tab == NAV_SEARCH && ui->view == SOURCES && ui->pending != IDLE) return;
@@ -2225,6 +2233,15 @@ static int receipt(library *ui) {
     if (!result && (ui->pending == CLOUD_BOOKS_DOWNLOAD_ALL || (ui->pending == TOOL_JOB && ui->tools.job == JOB_STORAGE) ||
                     (!clock_gettime(CLOCK_MONOTONIC, &now) && now.tv_sec < ui->deadline))) {
         unsigned char percent;
+        if (ui->pending == TOOL_JOB && ui->tools.job == JOB_UPGRADE && ui->worker.sidecar &&
+            pread(fileno(ui->worker.sidecar), &percent, 1, 0) == 1 && percent <= 100) {
+            int previous = ui->tools.upgrade.progress;
+            // Coalesce progress changes on e-ink. Repaint at completion or every 5%.
+            if (previous < 0 || percent / 5 != previous / 5) {
+                ui->tools.upgrade.progress = percent;
+                return 1;
+            }
+        }
         if (cloud_download(ui->pending) && ui->worker.sidecar &&
             pread(fileno(ui->worker.sidecar), &percent, 1, 0) == 1) {
             int value = percent <= 100 ? percent : -1;
@@ -2765,6 +2782,7 @@ static int receipt(library *ui) {
             memcpy(ui->groups, groups.rows, groups.count * sizeof(groups.rows[0]));
             ui->shelf_cache->group_count = groups.count;
             memcpy(ui->shelf_cache->groups, groups.rows, groups.count * sizeof(groups.rows[0]));
+            ui->shelf_loaded = 1;
             remember_shelf_cover(ui->shelf_cache, &rows);
             if (op == SHELF_EDIT) {
                 char moved[33] = "";
@@ -4541,7 +4559,7 @@ static app_geometry arrange_app(geometry g) {
     return panel;
 }
 
-enum { SETTINGS_ROWS = 6 };
+enum { SETTINGS_ROWS = 7 };
 _Static_assert(SETTINGS_ROWS < APP_ROWS, "settings home exceeds panel");
 static void arrange_settings_home(geometry g, app_geometry *panel) {
     int gap = kl_core_ui_unit(g.width, 17), top = panel->rows[0].y + kl_core_ui_unit(g.width, 10);
@@ -5206,6 +5224,7 @@ static int draw_app_settings(painter *p, geometry g, const library *ui) {
                settings_home_row(p, panel.rows[3], ICON_SOURCES, "连载更新", 1) ||
                settings_home_row(p, panel.rows[4], ICON_MANAGE, "存储与备份", 1) ||
                settings_home_row(p, panel.rows[5], ICON_DICTIONARY, "词典与生词本", 1) ||
+               settings_home_row(p, panel.rows[6], ICON_REFRESH, "在线升级", 1) ||
                settings_home_row(p, panel.rows[SETTINGS_ROWS], ICON_EXIT, "退出应用", 0);
     }
     if (ui->settings_page == APP_WALLPAPER || ui->settings_page == APP_WALLPAPER_PICK)
@@ -6069,6 +6088,12 @@ static kl_core_ui_box cancel_cloud_open_box(geometry g) {
 }
 
 #include "library_tools.h"
+
+void kl_confirm_app_update(void) {
+    if (!getenv("KL_UPDATE_TRIAL")) return;
+    if (!rename("/var/local/kindle-legado/update.testing", "/var/local/kindle-legado/update.passed"))
+        unsetenv("KL_UPDATE_TRIAL");
+}
 
 static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry g, int scene) {
     /* A shelf tab can also contain settings, credentials or a keyboard.
@@ -7006,6 +7031,10 @@ static int tap_app_settings(library *ui, kl_core_font *font, geometry g, int x, 
     }
     if (ui->settings_page == APP_SETTINGS) {
         arrange_settings_home(g, &panel);
+        if (hit(panel.rows[6], x, y)) {
+            if (ui->pending == IDLE || ui->pending == GET_SHELF) upgrade_request(ui, 0);
+            return 1;
+        }
         if (hit(panel.rows[5], x, y)) {
             if (ui->pending == IDLE || ui->pending == GET_SHELF) open_words(ui);
             return 1;
@@ -7101,6 +7130,8 @@ static void tap_link_entry(library *ui, geometry g, int x, int y) {
 }
 
 static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry g, int x, int y) {
+    if (ui->tools.page == APP_UPGRADE && ui->pending == IDLE && !strcmp(ui->tools.upgrade.status, "ready") &&
+        hit(tool_row(g, 5), x, y)) return 0;
     if (ui->tools.page) { tap_tools(ui, g, x, y); return 1; }
     if (opening_book(ui->pending)) {
         if (hit(cancel_cloud_open_box(g), x, y)) {
@@ -7538,6 +7569,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         puts(cover_visible ? "startup_cover=presented" : "startup_cover=unavailable");
     }
     int redraw = 1, result = 0, touched = 0, x = 0, y = 0;
+    int confirm_upgrade = getenv("KL_UPDATE_TRIAL") != NULL;
     int scene = !opening;
     screen shown_view = ui.view;
     app_page shown_settings = ui.settings_page;
@@ -7577,6 +7609,10 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
             int changed_scene = display->driver == KL_CORE_DRIVER_MTK &&
                                 (scene || ui.view != shown_view || ui.settings_page != shown_settings || overlay != shown_shelf_overlay);
             if (draw(&ui, font, display, g, changed_scene)) { result = -1; break; }
+            if (confirm_upgrade && ui.shelf_loaded) {
+                kl_confirm_app_update();
+                confirm_upgrade = 0;
+            }
             shown_view = ui.view;
             shown_settings = ui.settings_page;
             shown_shelf_overlay = overlay;

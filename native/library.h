@@ -11,6 +11,9 @@
 #include <signal.h>
 #include <time.h>
 
+// Called only after the first successful screen refresh of a trial version.
+void kl_confirm_app_update(void);
+
 typedef struct {
     char id[33];
     char binding[33];
