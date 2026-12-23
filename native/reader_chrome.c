@@ -200,6 +200,13 @@ int kl_reader_note_draw(kl_core_reader *reader, uint8_t *pixels, int stride, con
     return kl_core_font_size(p.font, original_size) || result ? -1 : 0;
 }
 
+// Only unhandled taps in the text area reach here. The caller applies RTL to all touch gestures.
+int kl_reader_tap_direction(unsigned width, unsigned down, unsigned up, int left_next, int rtl) {
+    if (down < width / 3 && up < width / 3) return left_next && !rtl ? 1 : -1;
+    if (down >= 2 * width / 3 && up >= 2 * width / 3) return 1;
+    return 0;
+}
+
 int kl_reader_menu_trigger(const kl_core_reader *reader, int x, int y) {
     if (y < reader->top) return 1;
     return x >= reader->width / 3 && x < 2 * reader->width / 3 && y < reader->height - reader->bottom;

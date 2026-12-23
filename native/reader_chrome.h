@@ -66,6 +66,7 @@ int kl_reader_draw_link_back(painter *p);
 int kl_reader_text_width(kl_core_font *font, const char *text);
 kl_menu_action kl_reader_menu_hit(const kl_core_reader *reader, int x, int y, int directory, kl_offline_state offline);
 void kl_reader_download_icon(painter *p, kl_core_ui_box box, int size, kl_offline_state offline);
+int kl_reader_tap_direction(unsigned width, unsigned down, unsigned up, int left_next, int rtl);
 int kl_reader_menu_trigger(const kl_core_reader *reader, int x, int y);
 int kl_reader_chapter_review_hit(const kl_core_reader *reader, int x, int y);
 int kl_reader_note_top(const kl_core_reader *reader, kl_note_kind kind);

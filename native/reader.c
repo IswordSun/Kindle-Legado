@@ -3507,8 +3507,8 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                     }
                     continue;
                 }
-                if (x < display->xres / 3 && event.x < display->xres / 3) direction = -1;
-                if (x >= 2 * display->xres / 3 && event.x >= 2 * display->xres / 3) direction = 1;
+                direction = kl_reader_tap_direction(display->xres, x, event.x, app->settings->left_tap_next,
+                                                    app->book && app->book->fixed_rtl);
             }
         }
         if (event.type == KL_CORE_EV_TOUCH_UP && app->book && app->book->fixed_rtl) direction = -direction;
@@ -3533,6 +3533,7 @@ static int read_pages(reading *app, kl_core_eink *display, kl_core_input *input,
     if (app->reader.style.page_animation && kl_core_eink_buffered(display))
         fputs("reader page animation buffers unavailable\n", stderr);
     kl_settings_menu settings = {.style_path = app->style_path};
+    kl_settings_load_taps(&settings);
     app->hide_review_marks = kl_review_marks_hidden(app->review_pref);
     app->settings = &settings;
     app->display = display;
