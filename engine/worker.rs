@@ -1,0 +1,2009 @@
+use futures::{stream, StreamExt};
+use reader_core::error::AppError;
+use reader_core::kindle_android_chinese as android_chinese;
+use reader_core::parser::js::{set_js_engine_timeout_secs, with_reading_context, ReadingInfo};
+use reader_core::crawler::fetcher::{SourceHttpBodyTooLarge, SourceHttpRateLimited};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use reader_core::service::book_service::{
+    BookLoginCheckFailed, BookPageHttpStatus, BookPageWebView, BookRuleJsTimeout, BookScriptNetworkError,
+    BookVerificationRequired,
+};
+use reader_core::{ChapterItem, KindleCacheScope, KindleChapter, ReaderCore, ReaderCoreError, ReaderCoreOptions};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::error::Error;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
+
+#[path = "kindle_covers.rs"]
+mod covers;
+#[path = "kindle_reviews.rs"]
+mod reviews;
+#[path = "kindle_source_reviews.rs"]
+mod source_reviews;
+#[path = "kindle_local_books.rs"]
+mod local_books;
+#[path = "kindle_epub.rs"]
+mod epub;
+#[path = "kindle_document_import.rs"]
+mod document_import;
+#[path = "kindle_fb2.rs"]
+mod fb2;
+#[path = "kindle_mobi.rs"]
+mod mobi;
+#[path = "kindle_fixed_pages.rs"]
+mod fixed_pages;
+#[path = "kindle_fixed_epub.rs"]
+mod fixed_epub;
+#[path = "kindle_source_tools.rs"]
+mod source_tools;
+#[path = "kindle_maintenance.rs"]
+mod maintenance;
+#[path = "kindle_dictionaries.rs"]
+mod dictionaries;
+#[path = "kindle_upload.rs"]
+mod upload;
+#[path = "kindle_sync.rs"]
+mod sync;
+#[path = "kindle_sync_edits.rs"]
+mod sync_edits;
+#[path = "kindle_sync_annotations.rs"]
+mod sync_annotations;
+#[path = "kindle_reading_stats.rs"]
+mod reading_stats;
+#[path = "kindle_shelf_groups.rs"]
+mod shelf_groups;
+#[path = "kindle_shelf_exchange.rs"]
+mod shelf_exchange;
+#[path = "kindle_android_annotations.rs"]
+mod android_annotations;
+#[path = "kindle_shelf_catalog.rs"]
+mod shelf_catalog;
+#[path = "kindle_book_export.rs"]
+mod book_export;
+#[path = "kindle_book_link.rs"]
+mod book_link;
+#[path = "kindle_android_sync.rs"]
+mod android_sync;
+#[path = "kindle_android_books.rs"]
+mod android_books;
+#[path = "kindle_android_epub.rs"]
+mod android_epub;
+#[path = "kindle_android_history.rs"]
+mod android_history;
+#[path = "kindle_android_typography.rs"]
+mod android_typography;
+#[path = "kindle_android_replacements.rs"]
+mod android_replacements;
+use covers::is_cover_file;
+
+const MAX_REQUEST: usize = 1024 * 1024;
+const MAX_SOURCE_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+const MAX_RESULT: usize = MAX_RESPONSE - b"{\"ok\":true,\"result\":}".len();
+const SEARCH_CONCURRENCY: usize = 4;
+const MAX_SEARCH_HITS: usize = 1024;
+const JS_TIMEOUT_SECONDS: u64 = 3;
+const MAX_BOOKMARK_CONTEXT: usize = 96; // Matches KL_POSITION_CONTEXT in native/book.h.
+const MAX_SHELF_INTRO: usize = 2048;
+
+#[derive(Debug, thiserror::Error)]
+#[error("response exceeds 4 MiB")]
+struct ChapterEncodingRequired;
+
+#[derive(Default)]
+struct ResponseSize(usize);
+
+impl Write for ResponseSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fits_response(result: &Value) -> Result<bool, serde_json::Error> {
+    let mut size = ResponseSize::default();
+    serde_json::to_writer(&mut size, result)?;
+    Ok(size.0 <= MAX_RESULT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CacheKind {
+    Toc,
+    Content,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Import { sources: Value },
+    ImportSourcesFile { inbox: PathBuf },
+    ImportSourcesUrl { url: String, #[serde(default)] subscribe: bool },
+    SourceView { filter: Option<String> },
+    SetSourceGroup { sources: Vec<String>, group: String },
+    SourceEdit { source: String, revision: Option<String>, field: Option<String>, value: Option<Value> },
+    UpdateSettings { hours: Option<u64>, remove: Option<String> },
+    UpdateTick { subscription: Option<String> },
+    Storage { action: String },
+    Dictionary { action: String, id: Option<String> },
+    ImportLocalBooks { inbox: PathBuf },
+    UploadBooks { address: Ipv4Addr, netmask: Option<Ipv4Addr> },
+    FixedPage { url: String, index: usize, view: fixed_pages::Viewport, #[serde(default)] raw: bool },
+    Sources,
+    SetSource { source: String, enabled: bool },
+    DeleteSources { sources: Vec<String> },
+    Search { source: String, key: String, page: i32 },
+    TestSource { source: String, key: String },
+    SearchSources {
+        source: Option<String>, key: String, page: i32,
+        #[serde(default, rename = "sourceOffset")]
+        source_offset: usize,
+    },
+    Detail {
+        source: String, url: String,
+        #[serde(default)] fetch_cover: bool,
+        #[serde(default)] from_search: bool,
+    },
+    PreviewBookLink { text: String },
+    Toc {
+        source: String,
+        url: String,
+        book_url: Option<String>,
+        book_name: Option<String>,
+        book_author: Option<String>,
+        #[serde(default)]
+        refresh: bool,
+    },
+    ScanCached { source: String, book_url: Option<String>, toc_url: Option<String>, urls: Vec<String> },
+    Content {
+        source: String,
+        url: String,
+        next: Option<String>,
+        book_url: Option<String>,
+        book_name: Option<String>,
+        book_author: Option<String>,
+        chapter_name: Option<String>,
+        chapter_index: Option<usize>,
+        chapter_vip: Option<bool>,
+        toc_url: Option<String>,
+        shelf_id: Option<String>,
+        #[serde(default)]
+        cache_only: bool,
+        #[serde(default)]
+        cached_read: bool,
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default)]
+        accept_body_base64: bool,
+        #[serde(default)]
+        mark_read: bool,
+    },
+    ChapterTitlePhoto {
+        source: String, url: String, book_url: Option<String>, toc_url: Option<String>,
+        book_name: Option<String>, book_author: Option<String>,
+        chapter_name: String, chapter_index: Option<i32>, chapter_vip: Option<bool>, next: Option<String>, action: String,
+    },
+    CacheInfo { source: String, url: String, kind: CacheKind, book_url: Option<String>, toc_url: Option<String> },
+    ReviewMarks {
+        source: String, url: String, book_url: Option<String>, toc_url: Option<String>,
+        book_name: Option<String>, book_author: Option<String>, chapter_name: Option<String>,
+        chapter_index: Option<usize>, chapter_vip: Option<bool>, next: Option<String>,
+    },
+    Reviews { url: String, paragraph: u32, page: u32, source: Option<String>, book_url: Option<String>,
+        reply_to: Option<source_reviews::ReplyTarget> },
+    ReviewReplies { url: String, comment: u32, page: u32 },
+    ClearBookCache { id: String, binding: String, progress: PathBuf },
+    Shelf,
+    ShelfView,
+    ReadingStatistics,
+    AndroidTypography { inbox: PathBuf, exchange: android_typography::Exchange },
+    RefreshShelfCatalog { id: String, binding: String, #[serde(default)] batch: bool },
+    SetShelfRefresh { id: String, binding: String, skip: bool },
+    ExportCachedBook { id: String, binding: String, inbox: PathBuf, format: book_export::Format },
+    ListAndroidBooks { config: PathBuf, folder: Vec<String>, offset: usize, page_size: Option<usize> },
+    ListAndroidProgress { config: PathBuf, offset: usize },
+    ImportAndroidBook { config: PathBuf, path: Vec<String>, #[serde(default)] report_progress: bool },
+    DownloadAllCloudBooks { config: PathBuf, folder: Vec<String>, #[serde(default)] report_progress: bool },
+    UploadAndroidBook { config: PathBuf, id: String, binding: String },
+    ShelfEdit { edit: shelf_groups::Edit },
+    ShelfExchange { inbox: PathBuf, progress: Option<PathBuf>, exchange: shelf_exchange::Exchange },
+    CheckWebdav { config: PathBuf },
+    ResumeWebdavBook { config: PathBuf, progress: PathBuf, id: String, binding: String },
+    SyncWebdav { config: PathBuf, progress: PathBuf, #[serde(default)] background: bool,
+        #[serde(default)] shelf_data: bool, #[serde(default)] checkpoint: bool },
+    TransferWebdavBook { config: PathBuf, progress: PathBuf, id: String, binding: String, upload: bool,
+        #[serde(default)] temporary: bool },
+    KeepWebdavBook { id: String, binding: String },
+    PublishWebdavBooks { config: PathBuf },
+    AndroidProgress { config: PathBuf, progress: PathBuf, id: String, binding: String, push: bool, confirm: Option<String>,
+        pairing: Option<android_sync::Pairing>, #[serde(default)] auto_sync: bool, auto_profile: Option<String> },
+    SyncPositions { id: String, binding: String, progress: PathBuf },
+    ChooseSyncPosition { id: String, binding: String, progress: PathBuf, revision: String },
+    ShelfCover { id: String, binding: String },
+    SetShelfCover { id: String, binding: String, inbox: PathBuf, edit: ShelfCoverEdit },
+    ShelfIntro { id: String, binding: String, #[serde(default)] full: bool },
+    ShelfDetails { id: String, binding: String },
+    AddBook { book: ShelfBook },
+    MarkBookOpened { id: String, binding: String },
+    RemoveBook { id: String, binding: String, #[serde(default)] delete_local: bool },
+    SwitchBook { id: String, current: BookBinding, target: BookBinding },
+    SwitchSources {
+        id: String,
+        #[serde(default, rename = "sourceOffset")]
+        source_offset: usize,
+    },
+    PrepareSwitch { id: String, source: String, url: String, progress: PathBuf },
+    BatchSwitchBook { id: String, binding: String, source: String, progress: PathBuf },
+    ReadSwitch {
+        id: String,
+        binding: String,
+        target: BookBinding,
+        chapter: String,
+        progress: PathBuf,
+        manual: bool,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum ShelfCoverEdit { Choose { name: String }, Reset }
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BookBinding {
+    source: String,
+    book_url: String,
+    toc_url: String,
+}
+
+impl BookBinding {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.source == local_books::SOURCE {
+            local_books::book_hash(&self.book_url)?;
+            if self.book_url != self.toc_url { return Err("invalid local book catalog".into()); }
+            return Ok(());
+        }
+        json_source_name(&self.source)?;
+        if self.source.len() >= 256 || self.book_url.is_empty() || self.book_url.len() >= 4096 ||
+            self.toc_url.is_empty() || self.toc_url.len() >= 4096 ||
+            self.book_url.contains('\0') || self.toc_url.contains('\0') {
+            return Err("invalid shelf binding".into());
+        }
+        Ok(())
+    }
+
+    fn same_book(&self, other: &Self) -> bool {
+        self.source == other.source && self.book_url == other.book_url
+    }
+
+    fn id(&self) -> Result<String, serde_json::Error> {
+        let identity = serde_json::to_string(&(&self.source, &self.book_url))?;
+        Ok(reader_core::util::hash::md5_hex(&identity))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShelfBook {
+    #[serde(default)]
+    id: String,
+    #[serde(flatten)]
+    binding: BookBinding,
+    name: String,
+    author: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_bindings: Vec<BookBinding>,
+    #[serde(default, skip_serializing_if = "is_unopened")]
+    last_opened: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cover_file: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skip_shelf_refresh: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cloud_only: bool,
+}
+
+fn is_unopened(sequence: &u64) -> bool {
+    *sequence == 0
+}
+
+impl ShelfBook {
+    fn owns(&self, binding: &BookBinding) -> bool {
+        self.binding.same_book(binding) || self.previous_bindings.iter().any(|previous| previous.same_book(binding))
+    }
+
+    fn response(&self, cover_directory: Option<&Path>) -> Result<Value, serde_json::Error> {
+        let mut value = serde_json::to_value(self)?;
+        value["bindingId"] = Value::String(self.binding.id()?);
+        if self.cloud_only { value["remoteFile"] = Value::Bool(true); }
+        if let Some(file) = cover_directory.and_then(|directory| covers::custom_cover(directory, &self.id)) {
+            value["coverFile"] = Value::String(file);
+        }
+        Ok(value)
+    }
+}
+
+enum ShelfUpdate {
+    Read,
+    Add(ShelfBook),
+    Open { id: String, binding: Option<String> },
+    KeepLocal { id: String, binding: String },
+    Switch {
+        id: String,
+        current: BookBinding,
+        target: BookBinding,
+        bookmark: Option<(PathBuf, Bookmark)>,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+struct Bookmark {
+    version: u8,
+    source: String,
+    toc: String,
+    chapter: String,
+    document: String,
+    offset: usize,
+    px: u8,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    context: Value,
+    #[serde(default, rename = "finishedChapter", skip_serializing_if = "Option::is_none")]
+    finished_chapter: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchHit {
+    name: String,
+    author: String,
+    source: String,
+    source_name: String,
+    book_url: String,
+}
+
+fn read_shelf(state: &Path) -> Result<Vec<ShelfBook>, Box<dyn Error>> {
+    read_shelf_file(&state.join("kindle-shelf.json"))
+}
+
+fn read_shelf_file(path: &Path) -> Result<Vec<ShelfBook>, Box<dyn Error>> {
+    match File::open(path) {
+        Ok(file) => {
+            let mut data = Vec::new();
+            file.take((MAX_RESPONSE + 1) as u64).read_to_end(&mut data)?;
+            if data.len() > MAX_RESPONSE {
+                return Err("shelf is too large".into());
+            }
+            Ok(serde_json::from_slice(&data)?)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn shelf_response(state: &Path, books: &mut [ShelfBook]) -> Result<Value, Box<dyn Error>> {
+    books.sort_by_key(|book| std::cmp::Reverse(book.last_opened));
+    let directory = state.join("covers");
+    let directory = directory.is_dir().then_some(directory.as_path());
+    let mut rows = books.iter().map(|book| book.response(directory)).collect::<Result<Vec<_>, _>>()?;
+    shelf_catalog::decorate(state, &mut rows);
+    let mut result = Value::Array(rows);
+    sync::decorate(state, &mut result);
+    Ok(result)
+}
+
+fn open_state_lock(state: &Path, name: &str) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(state.join(name))
+}
+
+fn state_lock(state: &Path, name: &str) -> io::Result<File> {
+    let lock = open_state_lock(state, name)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn update_shelf(state: &Path, update: ShelfUpdate) -> Result<Value, Box<dyn Error>> {
+    let _lock = state_lock(state, "kindle-shelf.lock")?;
+    let mut books = read_shelf(state)?;
+    let mut bookmark = None;
+    // Older readers send the shelf ID with the chapter request and sync it when saving the bookmark.
+    let persist = !matches!(&update, ShelfUpdate::Open { binding: None, .. });
+    let adding = matches!(&update, ShelfUpdate::Add(book) if !book.cloud_only);
+    let updated = match update {
+        ShelfUpdate::Read => return shelf_response(state, &mut books),
+        ShelfUpdate::Add(mut book) => {
+            book.binding.validate()?;
+            book.cover_file = book.cover_file.filter(|name| is_cover_file(name));
+            if book.name.trim().is_empty() || book.name.len() >= 256 || book.author.len() >= 256 ||
+                book.name.contains('\0') || book.author.contains('\0') {
+                return Err("invalid shelf book".into());
+            }
+            let existing = if let Some(index) = books.iter().position(|row| row.owns(&book.binding)) {
+                Some(books.remove(index))
+            } else {
+                restore_removed_book(state, &books, &book.binding)?
+            };
+            if let Some(mut existing) = existing {
+                if existing.binding.same_book(&book.binding) {
+                    existing.name = book.name;
+                    existing.author = book.author;
+                    if book.cover_file.is_some() { existing.cover_file = book.cover_file; }
+                    existing.cloud_only &= book.cloud_only;
+                }
+                existing
+            } else {
+                book.id = book.binding.id()?;
+                book.previous_bindings.clear();
+                book.last_opened = 0;
+                book
+            }
+        }
+        ShelfUpdate::KeepLocal { id, binding } => {
+            let book = books.iter_mut().find(|book| book.id == id).ok_or("shelf book is missing")?;
+            if book.binding.source != local_books::SOURCE || book.binding.id()? != binding {
+                return Err("book source changed before saving offline".into());
+            }
+            let hash = local_books::book_hash(&book.binding.book_url)?;
+            if !local_books::library(state).join(hash).is_dir() {
+                return Err("cloud reading cache is missing".into());
+            }
+            book.cloud_only = false;
+            save_shelf_file(&state.join("kindle-shelf.json"), &books, None, true)?;
+            return Ok(json!({"status": "downloaded"}));
+        }
+        ShelfUpdate::Open { id, binding } => {
+            let index = books.iter().position(|book| book.id == id).ok_or("shelf book is missing")?;
+            if let Some(binding) = binding {
+                if books[index].binding.id()? != binding {
+                    return Err("book source changed before opening".into());
+                }
+            }
+            let latest = books.iter().map(|book| book.last_opened).max().unwrap_or(0);
+            let opened_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .ok().and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()).unwrap_or(0);
+            let mut book = books.remove(index);
+            book.last_opened = opened_at.max(latest.checked_add(1).ok_or("shelf order overflow")?);
+            book
+        }
+        ShelfUpdate::Switch { id, current, target, bookmark: new_bookmark } => {
+            if current.source == local_books::SOURCE || target.source == local_books::SOURCE {
+                return Err("local books have no alternate source".into());
+            }
+            target.validate()?;
+            let index = books.iter().position(|row| row.id == id && row.binding == current)
+                .ok_or("book source changed before the switch")?;
+            if current.same_book(&target) {
+                return Err("choose a different book source".into());
+            }
+            if books.iter().any(|row| row.id != id && row.owns(&target)) {
+                return Err("the target already belongs to a different shelf book".into());
+            }
+            let mut book = books.remove(index);
+            book.previous_bindings.retain(|binding| !binding.same_book(&target));
+            book.previous_bindings.push(std::mem::replace(&mut book.binding, target));
+            bookmark = new_bookmark;
+            book
+        }
+    };
+    let result = updated.response(Some(&state.join("covers")))?;
+    books.insert(0, updated);
+    save_shelf_file(&state.join("kindle-shelf.json"), &books, bookmark, persist)?;
+    if adding {
+        sync_edits::membership(state, sync_edits::BOOKS, vec![books[0].binding.id()?], false)?;
+    }
+    Ok(result)
+}
+
+async fn shelf_cover(core: &ReaderCore, state: &Path, id: &str, binding: &str)
+    -> Result<Value, Box<dyn Error>>
+{
+    let books = read_shelf(state)?;
+    let book = books.iter().find(|book| book.id == id).ok_or("shelf book is missing")?;
+    book.binding.validate()?;
+    if book.binding.id()? != binding { return Err("book source changed before loading cover".into()); }
+    let directory = state.join("covers");
+    if let Some(file) = covers::custom_cover(&directory, id) { return Ok(json!({"coverFile": file})); }
+    if book.binding.source == local_books::SOURCE { return Ok(json!({})); }
+    if let Some(file) = covers::saved_cover(state, book.cover_file.as_deref()) {
+        return Ok(json!({"coverFile": file}));
+    }
+    let source = &book.binding.source;
+    let url = &book.binding.book_url;
+    let detail = timeout(Duration::from_secs(4), core.book_info(source, url, None)).await.ok().and_then(Result::ok);
+    let cover = covers::find(core, source, url, &book.name, &book.author,
+        detail.as_ref().and_then(|info| info.cover_url.as_deref())).await;
+    let Some(cover) = cover else { return Ok(json!({})); };
+
+    // The book can be removed or switched while its cover is downloading.
+    let _lock = state_lock(state, "kindle-shelf.lock")?;
+    let mut books = read_shelf(state)?;
+    let Some(latest) = books.iter_mut().find(|book| book.id == id) else { return Ok(json!({})); };
+    if latest.binding.id()? != binding || latest.name != book.name || latest.author != book.author {
+        return Ok(json!({}));
+    }
+    if let Some(file) = covers::custom_cover(&directory, id) { return Ok(json!({"coverFile": file})); }
+    if latest.cover_file != book.cover_file {
+        if let Some(file) = covers::saved_cover(state, latest.cover_file.as_deref()) {
+            return Ok(json!({"coverFile": file}));
+        }
+    }
+    latest.cover_file = Some(cover.clone());
+    save_shelf_file(&state.join("kindle-shelf.json"), &books, None, true)?;
+    Ok(json!({"coverFile": cover}))
+}
+
+fn set_shelf_cover(state: &Path, inbox: &Path, id: &str, binding: &str, edit: ShelfCoverEdit)
+    -> Result<Value, Box<dyn Error>>
+{
+    let file = covers::custom_name(id).ok_or("invalid shelf book identifier")?;
+    let bytes = match edit {
+        ShelfCoverEdit::Choose { name } => match covers::read_custom_cover(inbox, &name) {
+            Some(bytes) => Some(bytes),
+            None => return Ok(json!({"status":"invalid_image"})),
+        },
+        ShelfCoverEdit::Reset => None,
+    };
+    let _lock = state_lock(state, "kindle-shelf.lock")?;
+    let books = read_shelf(state)?;
+    let Some(book) = books.iter().find(|row| row.id == id) else { return Ok(json!({"status":"changed"})); };
+    if book.binding.id()? != binding { return Ok(json!({"status":"changed"})); }
+    let directory = state.join("covers");
+    let path = directory.join(&file);
+    if let Some(bytes) = bytes {
+        sync::save_bytes(&path, &bytes)?;
+        sync_edits::cover_changed(state, binding, Some(&bytes))?;
+        return Ok(json!({"status":"saved", "coverFile":file}));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => { File::open(&directory)?.sync_all()?; sync_kindle_fat(&directory)?; }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    sync_edits::cover_changed(state, binding, None)?;
+    Ok(json!({"status":"reset", "coverFile":book.cover_file}))
+}
+
+fn plain_intro(raw: &str) -> Option<String> {
+    let fragment = scraper::Html::parse_fragment(&raw[..raw.floor_char_boundary(32 * 1024)]);
+    let mut text = String::new();
+    for node in fragment.root_element().descendants() {
+        if let Some(element) = node.value().as_element() {
+            if matches!(element.name(), "br" | "p" | "div" | "li") { text.push(' '); }
+        } else if let Some(part) = node.value().as_text() {
+            if !node.ancestors().any(|parent| parent.value().as_element()
+                .is_some_and(|element| matches!(element.name(), "script" | "style"))) {
+                text.push_str(part);
+            }
+        }
+    }
+    text.retain(|ch| !ch.is_control() || ch.is_whitespace());
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.strip_prefix("简介：").or_else(|| text.strip_prefix("简介:")).unwrap_or(&text).trim();
+    (!text.is_empty()).then(|| text[..text.floor_char_boundary(MAX_SHELF_INTRO)].to_owned())
+}
+
+async fn alternate_intro(core: &ReaderCore, book: &ShelfBook) -> Option<String> {
+    let title = title_key(&book.name);
+    let author = title_key(&book.author);
+    if title.is_empty() || author.is_empty() { return None; }
+    let sources = core.list_sources().await.ok()?.into_iter().filter(|source| source.enabled &&
+        source.file_name != book.binding.source && json_source_name(&source.file_name).is_ok());
+    let mut jobs = stream::iter(sources).map(|source| {
+        let (title, author) = (&title, &author);
+        async move {
+            let hits = core.search(&source.file_name, &book.name, 1, None).await.ok()?;
+            let matches = hits.iter().filter(|hit| title_key(&hit.name) == *title &&
+                (hit.author.trim().is_empty() || title_key(&hit.author) == *author));
+            for hit in matches.take(2) {
+                let Ok(detail) = core.book_info(&source.file_name, &hit.book_url, None).await else { continue; };
+                if title_key(&detail.name) == *title && title_key(&detail.author) == *author {
+                    if let Some(intro) = detail.intro.as_deref().and_then(plain_intro) { return Some(intro); }
+                }
+            }
+            None
+        }
+    }).buffer_unordered(SEARCH_CONCURRENCY);
+    while let Some(intro) = jobs.next().await {
+        if intro.is_some() { return intro; }
+    }
+    None
+}
+
+async fn shelf_intro(core: &ReaderCore, state: &Path, id: &str, binding: &str, full: bool)
+    -> Result<Value, Box<dyn Error>>
+{
+    let books = read_shelf(state)?;
+    let book = books.iter().find(|book| book.id == id).ok_or("shelf book is missing")?;
+    book.binding.validate()?;
+    if book.binding.id()? != binding { return Err("book source changed before loading introduction".into()); }
+    if !full && book.last_opened == 0 { return Ok(json!({})); }
+    let reply = |text: &str| json!({"intro": if full { text } else { &text[..text.floor_char_boundary(512)] }});
+    let identity = serde_json::to_string(&(binding, &book.name, &book.author))?;
+    let key = reader_core::util::hash::md5_hex(&identity);
+    let path = state.join("reader/cache/intros").join(format!("{key}.json"));
+    if let Ok(Some(text)) = sync::load::<String>(&path, MAX_SHELF_INTRO * 2 + 2) {
+        if !text.is_empty() && text.len() <= MAX_SHELF_INTRO && !text.contains('\0') {
+            return Ok(reply(&text));
+        }
+    }
+    let intro = if book.binding.source == local_books::SOURCE {
+        let hash = local_books::book_hash(&book.binding.book_url)?;
+        let path = local_books::library(state).join(hash).join("book.epub");
+        epub::description(&path).ok().flatten().as_deref().and_then(plain_intro)
+    } else {
+        let detail = timeout(Duration::from_secs(4), core.book_info(
+            &book.binding.source, &book.binding.book_url, None)).await.ok().and_then(Result::ok);
+        match detail.and_then(|detail| detail.intro.as_deref().and_then(plain_intro)) {
+            Some(intro) => Some(intro),
+            None => timeout(Duration::from_secs(4), alternate_intro(core, book)).await.ok().flatten(),
+        }
+    };
+    let Some(intro) = intro else { return Ok(json!({})); };
+    if let Err(error) = sync::save(&path, &intro) {
+        eprintln!("could not save shelf introduction: {error}");
+    }
+    Ok(reply(&intro))
+}
+
+fn sync_published_shelf_file(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| io::Error::other("shelf file has no parent directory"))?;
+    File::open(path)?.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    sync_kindle_fat(path)
+}
+
+fn save_shelf_file(path: &Path, books: &[ShelfBook], bookmark: Option<(PathBuf, Bookmark)>, persist: bool)
+    -> Result<(), Box<dyn Error>>
+{
+    let bytes = serde_json::to_vec(books)?;
+    // Reserve space for the binding IDs and conflict flags added to the shelf response.
+    if bytes.len() + books.len() * 67 + 32 > MAX_RESPONSE {
+        return Err("shelf is too large".into());
+    }
+    let staging = path.with_extension("new");
+    let saved = (|| -> Result<(), Box<dyn Error>> {
+        let mut file = File::create(&staging)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        if let Some((path, position)) = bookmark {
+            let temp = path.with_extension("switch.tmp");
+            let saved = (|| -> Result<(), Box<dyn Error>> {
+                let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temp)?;
+                serde_json::to_writer(&mut file, &position)?;
+                file.sync_all()?;
+                fs::rename(&temp, &path)?;
+                sync_published_shelf_file(&path)?;
+                Ok(())
+            })();
+            if saved.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            saved?;
+        }
+        fs::rename(&staging, path)?;
+        // The staged file is already durable. Commit its new name even on
+        // book open, keeping the more expensive volume flush off that path.
+        let parent = path.parent().ok_or_else(|| io::Error::other("shelf file has no parent directory"))?;
+        File::open(parent)?.sync_all()?;
+        if persist { sync_kindle_fat(path)?; }
+        Ok(())
+    })();
+    if saved.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    saved
+}
+
+fn restore_removed_book(state: &Path, books: &[ShelfBook], binding: &BookBinding)
+    -> Result<Option<ShelfBook>, Box<dyn Error>>
+{
+    let removed = read_shelf_file(&state.join("kindle-shelf-removed.json"))?;
+    let Some(mut book) = removed.into_iter().find(|book| book.owns(binding)) else { return Ok(None) };
+    if books.iter().any(|row| row.id == book.id) { return Ok(None); }
+    if books.iter().any(|row| row.owns(&book.binding)) {
+        book.binding = binding.clone();
+    }
+    book.previous_bindings.retain(|old| !old.same_book(&book.binding) &&
+        !books.iter().any(|row| row.owns(old)));
+    book.last_opened = 0;
+    Ok(Some(book))
+}
+
+fn remove_shelf_books(state: &Path, targets: &[shelf_groups::BookRef], delete_local: bool)
+    -> Result<Value, Box<dyn Error>>
+{
+    let _webdav = if delete_local { Some(state_lock(state, "kindle-webdav.lock")?) } else { None };
+    let _local_books = if delete_local { Some(state_lock(state, "local-books.lock")?) } else { None };
+    let _lock = state_lock(state, "kindle-shelf.lock")?;
+    let shelf = state.join("kindle-shelf.json");
+    let mut books = read_shelf(state)?;
+    let targets = shelf_groups::matching_books(&books, targets, true)?;
+    if targets.is_empty() {
+        if shelf.try_exists()? { sync_published_shelf_file(&shelf)?; }
+        if delete_local { return Ok(json!({"deletedLocal":true})); }
+        return shelf_response(state, &mut books);
+    }
+    if delete_local {
+        let book = books.iter().find(|book| targets.contains(&book.id)).expect("matched shelf book");
+        if targets.len() != 1 || book.binding.source != local_books::SOURCE {
+            return Err("only one local book can be deleted".into());
+        }
+        let reading = open_state_lock(state, "kindle-reading.lock")?;
+        reading.try_lock()?;
+        local_books::delete_copy(state, &book.binding.book_url)?;
+    }
+    let path = state.join("kindle-shelf-removed.json");
+    let mut removed = read_shelf_file(&path)?;
+    removed.retain(|row| !targets.contains(&row.id));
+    let (remaining, archived): (Vec<_>, Vec<_>) = books.into_iter().partition(|book| !targets.contains(&book.id));
+    books = remaining;
+    let bindings = archived.iter().flat_map(|book| std::iter::once(&book.binding).chain(&book.previous_bindings))
+        .map(BookBinding::id).collect::<Result<Vec<_>, _>>()?;
+    removed.splice(0..0, archived);
+    // Publish the retained identity first. A failed shelf write leaves the live entry in place.
+    save_shelf_file(&path, &removed, None, true)?;
+    save_shelf_file(&shelf, &books, None, true)?;
+    if delete_local { return Ok(json!({"deletedLocal":true})); }
+    sync_edits::membership(state, sync_edits::BOOKS, bindings, true)?;
+    shelf_response(state, &mut books)
+}
+
+fn json_source_name(name: &str) -> Result<&str, Box<dyn Error>> {
+    if !name.ends_with(".legado.json") || name.contains(['/', '\\', '\0']) {
+        return Err("expected an imported Legado JSON source name".into());
+    }
+    Ok(name)
+}
+
+fn reading_info(name: &str, author: &str) -> ReadingInfo {
+    ReadingInfo { name: name.to_owned(), author: author.to_owned(), ..Default::default() }
+}
+
+fn catalog_info(name: &str, author: &str, chapters: &[ChapterItem], index: usize) -> ReadingInfo {
+    let chapter = &chapters[index];
+    ReadingInfo {
+        chapter_title: chapter.name.clone(), chapter_index: index,
+        is_vip: chapter.is_vip.or(chapter.vip).unwrap_or(false),
+        next_chapter: Some(chapters.get(index + 1).unwrap_or(&chapters[0]).url.clone()),
+        ..reading_info(name, author)
+    }
+}
+
+fn validate_toc(chapters: &[ChapterItem]) -> Result<(), ReaderCoreError> {
+    if chapters.is_empty() || chapters.len() > 16384 || chapters.iter().any(|chapter| {
+        chapter.url.is_empty() || chapter.url.len() >= 4096 || chapter.url.contains('\0')
+    }) || serde_json::to_vec(chapters)?.len() > MAX_RESPONSE - 32 {
+        return Err(AppError::BadRequest("directory does not fit on Kindle".into()).into());
+    }
+    Ok(())
+}
+
+async fn source_test_step<T>(
+    deadline: Instant,
+    step: impl std::future::Future<Output = Result<T, ReaderCoreError>>,
+) -> Result<T, &'static str> {
+    match timeout_at(deadline, step).await {
+        Ok(result) => result.map_err(|error| error_code(&error)),
+        Err(_) => Err("SOURCE_TEST_TIMEOUT"),
+    }
+}
+
+async fn test_source(core: &ReaderCore, source: &str, key: &str) -> Result<Value, Box<dyn Error>> {
+    let source = json_source_name(source)?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("source test requires a keyword".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(24);
+    if !core.list_sources().await?.iter().any(|item| item.file_name == source && item.enabled) {
+        return Ok(json!({"passed": 0, "failure": "SOURCE_NOT_FOUND"}));
+    }
+
+    let mut passed = 0;
+    let mut book_title = String::new();
+    let mut chapter_title = String::new();
+    let mut chapter_count = 0;
+    let usable_url = |url: &str| !url.trim().is_empty() && url.len() < 4096 && !url.contains('\0');
+    let sample_title = |title: &str| -> String {
+        title.chars().filter(|c| !c.is_control()).take(60).collect()
+    };
+    let tested = async {
+        let books = source_test_step(deadline, core.search(source, key, 1, None)).await?;
+        let wanted = title_key(key);
+        let sample = books.iter().filter(|book| !book.name.trim().is_empty() && usable_url(&book.book_url))
+            .min_by_key(|book| title_key(&book.name) != wanted)
+            .ok_or("SOURCE_TEST_NO_BOOK")?;
+        book_title = sample_title(&sample.name);
+        passed += 1;
+
+        let detail = source_test_step(deadline, core.kindle_book_info_from_search(source, &sample.book_url)).await?;
+        let book_url = detail.book_url.as_deref().unwrap_or(&sample.book_url);
+        let toc_url = detail.toc_url.as_deref().filter(|url| !url.trim().is_empty()).unwrap_or(book_url);
+        if detail.name.trim().is_empty() || !usable_url(book_url) || !usable_url(toc_url) {
+            return Err("SOURCE_TEST_NO_DETAIL");
+        }
+        book_title = sample_title(&detail.name);
+        passed += 1;
+
+        let chapters = source_test_step(deadline, with_reading_context(Some(book_url), Some(toc_url), None,
+            reading_info(&detail.name, &detail.author), core.kindle_live_toc(source, toc_url))).await?;
+        validate_toc(&chapters).map_err(|_| "SOURCE_TEST_NO_TOC")?;
+        chapter_count = chapters.len();
+        passed += 1;
+
+        let index = chapters.iter().position(|chapter| chapter.is_vip != Some(true)).ok_or("SOURCE_TEST_PAID")?;
+        let chapter = &chapters[index];
+        chapter_title = sample_title(&chapter.name);
+        let info = catalog_info(&detail.name, &detail.author, &chapters, index);
+        let next = info.next_chapter.clone();
+        let body = source_test_step(deadline, with_reading_context(Some(book_url), Some(toc_url), Some(&chapter.url),
+            info, core.kindle_live_chapter(source, &chapter.url, next.as_deref()))).await?;
+        if body.trim().is_empty() {
+            return Err("SOURCE_TEST_NO_CONTENT");
+        }
+        passed += 1;
+        Ok(())
+    }.await;
+    Ok(json!({
+        "passed": passed, "failure": tested.err(), "book": book_title,
+        "chapter": chapter_title, "chapters": chapter_count,
+    }))
+}
+
+async fn search_hits(
+    core: &ReaderCore, source: Option<&str>, key: &str, page: i32, alternate: Option<&ShelfBook>,
+    source_offset: usize,
+)
+    -> Result<Value, Box<dyn Error>>
+{
+    if key.trim().is_empty() || page < 1 {
+        return Err("search requires a keyword and a positive page".into());
+    }
+    let source = source.map(json_source_name).transpose()?;
+    let mut sources: Vec<_> = core.list_sources().await?.into_iter().filter(|item| {
+        item.enabled && json_source_name(&item.file_name).is_ok() &&
+            alternate.is_none_or(|book| book.binding.source != item.file_name) &&
+            source.is_none_or(|selected| selected == item.file_name)
+    }).collect();
+    if source.is_some() && sources.is_empty() {
+        return Err("source is disabled or missing".into());
+    }
+    sources.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.file_name.cmp(&b.file_name)));
+    let start = if source_offset < sources.len() { source_offset } else { 0 };
+    let total = sources.len() - start;
+    let per_source = Duration::from_secs(if source.is_some() { 15 } else { 8 });
+    let deadline = Instant::now() + Duration::from_secs(24);
+    let mut jobs = stream::iter(sources.into_iter().skip(start).enumerate()).map(|(index, item)| async move {
+        let result = timeout(per_source, core.search(&item.file_name, key, page, None)).await;
+        (index, item, result)
+    }).buffer_unordered(SEARCH_CONCURRENCY);
+
+    let mut hits = Vec::new();
+    let mut encoded_bytes = 0;
+    let mut successful = 0;
+    let mut failed = 0;
+    let mut web_view_required = 0;
+    let mut js_timed_out = 0;
+    let mut login_required = 0;
+    let mut verification_required = 0;
+    let mut login_check_failed = 0;
+    let mut oversized_responses = 0;
+    let mut rate_limited = 0;
+    let mut truncated = false;
+    let mut completed = vec![false; total];
+    while let Ok(Some((index, item, result))) = timeout_at(deadline, jobs.next()).await {
+        completed[index] = true;
+        let books = match result {
+            Ok(Ok(books)) => books,
+            failure => {
+                failed += 1;
+                if let Ok(Err(error)) = failure {
+                    match error_code(&error) {
+                        "WEBVIEW_REQUIRED" => web_view_required += 1,
+                        "SCRIPT_TIMEOUT" => js_timed_out += 1,
+                        "SOURCE_LOGIN_REQUIRED" => login_required += 1,
+                        "SOURCE_VERIFICATION_REQUIRED" => verification_required += 1,
+                        "SOURCE_LOGIN_CHECK_FAILED" => login_check_failed += 1,
+                        "SOURCE_PAGE_TOO_LARGE" => oversized_responses += 1,
+                        "RATE_LIMITED" => rate_limited += 1,
+                        _ => (),
+                    }
+                }
+                continue;
+            }
+        };
+        successful += 1;
+        let mut seen = HashSet::new();
+        for mut book in books {
+            if book.name.trim().is_empty() || book.book_url.is_empty() || book.book_url.len() >= 4096 ||
+                alternate.is_some_and(|old| title_key(&old.name) != title_key(&book.name) ||
+                    (!old.author.trim().is_empty() && !book.author.trim().is_empty() &&
+                        title_key(&old.author) != title_key(&book.author))) ||
+                !seen.insert(book.book_url.clone()) {
+                continue;
+            }
+            book.name.truncate(book.name.floor_char_boundary(255));
+            book.author.truncate(book.author.floor_char_boundary(255));
+            let hit = SearchHit {
+                name: book.name, author: book.author, book_url: book.book_url,
+                source: item.file_name.clone(),
+                source_name: item.name[..item.name.floor_char_boundary(255)].to_owned(),
+            };
+            let size = serde_json::to_vec(&hit)?.len() + 1;
+            if hits.len() >= MAX_SEARCH_HITS || encoded_bytes + size > MAX_RESPONSE - 1024 {
+                truncated = true;
+                break;
+            }
+            hits.push((index, hit));
+            encoded_bytes += size;
+        }
+    }
+    hits.sort_by_key(|(index, _)| *index);
+    let mut summary = json!({
+        "books": hits.into_iter().map(|(_, hit)| hit).collect::<Vec<_>>(),
+        "total": total, "successful": successful, "failed": failed,
+        "unfinished": total - successful - failed, "truncated": truncated,
+    });
+    // Completions can arrive out of order. Only skip an uninterrupted prefix of finished sources.
+    if let Some(next) = completed.iter().position(|&done| !done).filter(|&next| next > 0) {
+        summary["nextSourceOffset"] = json!(start + next);
+    }
+    if web_view_required > 0 { summary["webViewRequired"] = json!(web_view_required); }
+    if js_timed_out > 0 { summary["jsTimedOut"] = json!(js_timed_out); }
+    if login_required > 0 { summary["loginRequired"] = json!(login_required); }
+    if verification_required > 0 { summary["verificationRequired"] = json!(verification_required); }
+    if login_check_failed > 0 { summary["loginCheckFailed"] = json!(login_check_failed); }
+    if oversized_responses > 0 { summary["oversizedResponses"] = json!(oversized_responses); }
+    if rate_limited > 0 { summary["rateLimited"] = json!(rate_limited); }
+    Ok(summary)
+}
+
+fn title_key(name: &str) -> String {
+    name.chars().filter(|ch| !ch.is_whitespace()).flat_map(char::to_lowercase).collect()
+}
+
+fn matching_chapter(old: &[ChapterItem], new: &[ChapterItem], url: &str) -> Option<usize> {
+    let from = old.iter().position(|chapter| chapter.url == url)?;
+    let old: Vec<_> = old.iter().map(|chapter| title_key(&chapter.name)).collect();
+    let new: Vec<_> = new.iter().map(|chapter| title_key(&chapter.name)).collect();
+    let title = &old[from];
+    if title.is_empty() { return None; }
+    let candidates: Vec<_> = new.iter().enumerate().filter_map(|(i, name)| (name == title).then_some(i)).collect();
+    if candidates.len() == 1 && old.iter().filter(|name| *name == title).count() == 1 {
+        return candidates.first().copied();
+    }
+    let mut best = None;
+    let mut high = 0;
+    for i in candidates {
+        let previous = from > 0 && i > 0 && !old[from - 1].is_empty() && old[from - 1] == new[i - 1];
+        let next = from + 1 < old.len() && i + 1 < new.len() && !old[from + 1].is_empty() && old[from + 1] == new[i + 1];
+        let score = u8::from(previous) + u8::from(next);
+        if score > high {
+            high = score;
+            best = Some(i);
+        } else if score == high {
+            best = None;
+        }
+    }
+    best
+}
+
+fn owns_legacy_toc(books: &[ShelfBook], source: &str, url: &str) -> bool {
+    // A pre-upgrade catalog has only a URL key. Ignore it when a second source claims that URL.
+    books.iter().flat_map(|book| std::iter::once(&book.binding).chain(&book.previous_bindings))
+        .all(|binding| binding.toc_url != url || binding.source == source)
+}
+
+fn cache_book_index(state: &Path) -> Result<Vec<ShelfBook>, Box<dyn Error>> {
+    let mut books = read_shelf(state)?;
+    books.extend(read_shelf_file(&state.join("kindle-shelf-removed.json"))?);
+    Ok(books)
+}
+
+fn registered_bindings(books: &[ShelfBook]) -> impl Iterator<Item = &BookBinding> {
+    books.iter().flat_map(|book| std::iter::once(&book.binding).chain(&book.previous_bindings))
+}
+
+fn catalog_cache_scope<'a>(
+    books: &[ShelfBook], source: &str, toc: &str, book_url: Option<&'a str>,
+) -> KindleCacheScope<'a> {
+    let mut scope = KindleCacheScope { book_url, legacy_source: false, legacy_url: owns_legacy_toc(books, source, toc) };
+    if let Some(url) = book_url {
+        let mut owners = registered_bindings(books).filter(|book| book.source == source && book.toc_url == toc).peekable();
+        scope.legacy_source = owners.peek().is_some() && owners.all(|owner| owner.book_url == url);
+        scope.legacy_url &= scope.legacy_source;
+    }
+    scope
+}
+
+fn requested_catalog_scope<'a>(state: &Path, source: &str, toc: &str, book_url: Option<&'a str>) -> KindleCacheScope<'a> {
+    let book_url = book_url.filter(|url| !url.is_empty());
+    cache_book_index(state).map_or(KindleCacheScope { book_url, ..Default::default() },
+        |books| catalog_cache_scope(&books, source, toc, book_url))
+}
+
+fn legacy_chapter_marker(state: &Path, binding: &BookBinding) -> Result<PathBuf, serde_json::Error> {
+    Ok(state.join("reader/cache/cleared-books").join(binding.id()?))
+}
+
+fn unopened_without_checkpoint(book: &ShelfBook, binding: &BookBinding, progress: &Path) -> bool {
+    if book.binding != *binding || book.last_opened != 0 || !book.previous_bindings.is_empty() {
+        return false;
+    }
+    let Ok(binding_id) = binding.id() else { return false };
+    let Ok(position) = bookmark_path(progress, &book.id, &binding_id) else { return false };
+    [position.with_extension("json.download"), position].iter()
+        .all(|path| path.symlink_metadata().is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
+}
+
+async fn legacy_chapter_owned(
+    core: &ReaderCore, state: &Path, source: &str, book_url: &str, toc: Option<&str>, chapter: &str,
+) -> bool {
+    let Ok(books) = cache_book_index(state) else { return false };
+    let progress = std::env::var_os("KL_PROGRESS").map(PathBuf::from);
+    let mut owner = false;
+    let mut visited = HashSet::new();
+    let bindings = books.iter().flat_map(|row| std::iter::once(&row.binding).chain(&row.previous_bindings)
+        .map(move |binding| (row, binding)));
+    for (row, book) in bindings.filter(|(_, book)| book.source == source) {
+        let key = (&book.book_url, &book.toc_url);
+        if visited.contains(&key) { continue; }
+        if book.book_url == book_url && toc.is_some_and(|toc| toc != book.toc_url) { continue; }
+        let scope = catalog_cache_scope(&books, source, &book.toc_url, Some(&book.book_url));
+        let catalog = match core.kindle_cached_catalog(source, &book.toc_url, scope).await {
+            Ok(Some(catalog)) => catalog,
+            Ok(None) if book.book_url != book_url && progress.as_deref()
+                .is_some_and(|progress| unopened_without_checkpoint(row, book, progress)) => continue,
+            _ => return false,
+        };
+        visited.insert(key);
+        if validate_toc(&catalog).is_err() { return false; }
+        if catalog.iter().any(|entry| entry.url == chapter) {
+            if book.book_url != book_url || !legacy_chapter_marker(state, book)
+                .is_ok_and(|path| !path.try_exists().unwrap_or(true)) {
+                return false;
+            }
+            owner = true;
+        }
+    }
+    owner
+}
+
+async fn chapter_cache_scope<'a>(
+    core: &ReaderCore, state: &Path, source: &str, book_url: Option<&'a str>, toc: Option<&str>, chapter: &str,
+) -> KindleCacheScope<'a> {
+    let book_url = book_url.filter(|url| !url.is_empty());
+    let mut scope = KindleCacheScope { book_url, ..Default::default() };
+    if let Some(book) = book_url {
+        if !core.kindle_has_chapter(source, chapter, book_url).await && core.kindle_has_chapter(source, chapter, None).await {
+            scope.legacy_source = legacy_chapter_owned(core, state, source, book, toc, chapter).await;
+        }
+    }
+    scope
+}
+
+fn bookmark_path(progress: &Path, id: &str, binding: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let safe = |id: &str| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    if !progress.is_absolute() || !safe(id) || !safe(binding) {
+        return Err("invalid bookmark location".into());
+    }
+    Ok(progress.join(if id == binding { format!("{id}.json") } else { format!("{id}.{binding}.json") }))
+}
+
+fn sync_kindle_fat(path: &Path) -> io::Result<()> {
+    if !path.starts_with("/mnt/us") { return Ok(()); }
+    let mounts = fs::read_to_string("/proc/mounts")?;
+    let fat_backing = mounts.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace().skip(1);
+        fields.next() == Some("/mnt/base-us") && matches!(fields.next(), Some("vfat" | "msdos"))
+    });
+    // The FSP directory sync alone does not persist deletions on its loop-backed FAT volume.
+    if fat_backing && !std::process::Command::new("/bin/sync").status()?.success() {
+        return Err(io::Error::other("could not sync Kindle user storage"));
+    }
+    Ok(())
+}
+
+async fn clear_book_cache(core: &ReaderCore, state: &Path, id: &str, binding: &str, progress: &Path)
+    -> Result<Value, Box<dyn Error>>
+{
+    let _lock = state_lock(state, "kindle-shelf.lock")?;
+    let mut books = read_shelf(state)?;
+    let active = books.len();
+    books.extend(read_shelf_file(&state.join("kindle-shelf-removed.json"))?);
+    let book = books[..active].iter().find(|book| book.id == id).ok_or("shelf book is missing")?;
+    let target = &book.binding;
+    target.validate()?;
+    if target.id()? != binding { return Err("book source changed before clearing cache".into()); }
+    let scope = catalog_cache_scope(&books, &target.source, &target.toc_url, Some(&target.book_url));
+    let has_work_cache = core.kindle_has_work_cache(&target.source, &target.book_url).await;
+    let scoped = core.kindle_cached_catalog(&target.source, &target.toc_url,
+        KindleCacheScope { book_url: scope.book_url, ..Default::default() }).await;
+    let scoped = match scoped {
+        Ok(Some(catalog)) if validate_toc(&catalog).is_ok() => Some(catalog),
+        Ok(None) => None,
+        _ if has_work_cache => None,
+        _ => return Ok(json!({"status": "catalog_missing"})),
+    };
+    let can_clear_work = has_work_cache || scoped.is_some();
+    let legacy = if scope.legacy_source {
+        core.kindle_cached_catalog(&target.source, &target.toc_url,
+            KindleCacheScope { legacy_url: scope.legacy_url, ..Default::default() }).await.ok().flatten()
+            .filter(|catalog| validate_toc(catalog).is_ok())
+    } else { None };
+    if !can_clear_work && legacy.is_none() {
+        return Ok(json!({"status": "catalog_missing"}));
+    }
+    // The catalog is used only to attribute address-only legacy entries. The
+    // work-specific directory also contains chapters removed by later updates.
+    let chapters: HashSet<_> = scoped.as_ref().or(legacy.as_ref()).into_iter().flatten()
+        .map(|chapter| &chapter.url).collect();
+    let mut legacy_chapters: HashSet<_> = legacy.iter().flatten().map(|chapter| &chapter.url)
+        .filter(|url| chapters.contains(*url)).cloned().collect();
+    let count = legacy_chapters.len();
+    for row in &books {
+        let bindings = std::iter::once(&row.binding).chain(&row.previous_bindings);
+        for other in bindings.filter(|other| other.source == target.source && (row.id != id || *other != target)) {
+            if legacy_chapters.is_empty() { break; }
+            let scope = catalog_cache_scope(&books, &other.source, &other.toc_url, Some(&other.book_url));
+            let cached = core.kindle_cached_catalog(&other.source, &other.toc_url, scope).await;
+            match cached {
+                Ok(Some(local)) if validate_toc(&local).is_ok() => {
+                    for chapter in local { legacy_chapters.remove(&chapter.url); }
+                }
+                Ok(None) => {
+                    let position = bookmark_path(progress, &row.id, &other.id()?)?;
+                    if (row.binding == *other && row.last_opened > 0) || position.try_exists()? ||
+                        position.with_extension("json.download").try_exists()? {
+                        if !can_clear_work { return Ok(json!({"status": "other_catalog_missing"})); }
+                        legacy_chapters.clear();
+                    }
+                }
+                _ => {
+                    if !can_clear_work { return Ok(json!({"status": "other_catalog_missing"})); }
+                    legacy_chapters.clear();
+                }
+            }
+        }
+    }
+    let shared = count - legacy_chapters.len();
+    if !can_clear_work && legacy_chapters.is_empty() {
+        return Ok(json!({"status": "cleared", "removed": 0, "shared": shared}));
+    }
+    let checkpoint = bookmark_path(progress, id, binding)?.with_extension("json.download");
+    // Clear the old completion marker first. An interrupted deletion can be checked from chapter one.
+    match fs::remove_file(&checkpoint) {
+        Ok(()) => File::open(progress)?.sync_all()?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
+    }
+    sync::save(&legacy_chapter_marker(state, target)?, &true)?;
+    sync_kindle_fat(progress)?;
+    let cleared = core.kindle_clear_cached_chapters(&target.source, &target.book_url,
+        legacy_chapters.into_iter().collect()).await;
+    let synced = sync_kindle_fat(state);
+    let removed = cleared?;
+    synced?;
+    Ok(json!({"status": "cleared", "removed": removed, "shared": shared}))
+}
+
+async fn shelf_details(core: &ReaderCore, state: &Path, id: &str, binding: &str)
+    -> Result<Value, Box<dyn Error>>
+{
+    let books = cache_book_index(state)?;
+    let book = books.iter().find(|row| row.id == id).ok_or("shelf book is missing")?;
+    let target = &book.binding;
+    if target.id()? != binding { return Err("book source changed before loading details".into()); }
+    if target.source == local_books::SOURCE {
+        let present = local_books::available(state, &target.book_url).unwrap_or(false);
+        return Ok(json!({"sourceName":"本地导入", "download":if present { "local" } else { "missing" }}));
+    }
+    let name = core.list_sources().await?.into_iter().find(|source| source.file_name == target.source)
+        .map(|source| source.name);
+    let scope = catalog_cache_scope(&books, &target.source, &target.toc_url, Some(&target.book_url));
+    let mut result = json!({"sourceName":name, "download":"unknown"});
+    let Some(chapters) = core.kindle_cached_catalog(&target.source, &target.toc_url, scope).await? else {
+        if !core.kindle_has_work_cache(&target.source, &target.book_url).await { result["download"] = json!("none"); }
+        return Ok(result);
+    };
+    validate_toc(&chapters)?;
+    let scan = async {
+        let mut cached = 0;
+        for (index, chapter) in chapters.iter().enumerate() {
+            if index % 64 == 0 { tokio::task::yield_now().await; }
+            if core.kindle_has_chapter(&target.source, &chapter.url, scope.book_url).await ||
+                (core.kindle_has_chapter(&target.source, &chapter.url, None).await &&
+                 legacy_chapter_owned(core, state, &target.source, &target.book_url,
+                                      Some(&target.toc_url), &chapter.url).await) {
+                cached += 1;
+            }
+        }
+        cached
+    };
+    if let Ok(cached) = timeout(Duration::from_secs(4), scan).await {
+        result["download"] = json!(if cached == 0 { "none" } else if cached == chapters.len() { "complete" } else { "partial" });
+        result["cached"] = json!(cached);
+        result["total"] = json!(chapters.len());
+    }
+    Ok(result)
+}
+
+fn read_bookmark(path: &Path, binding: &BookBinding) -> Option<Bookmark> {
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(65537).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 65536 { return None; }
+    let saved: Bookmark = serde_json::from_slice(&bytes).ok()?;
+    (saved.version == 1 && saved.source == binding.source && saved.toc == binding.toc_url &&
+        !saved.chapter.is_empty() && saved.chapter.len() < 4096 && !saved.chapter.contains('\0') &&
+        // Keep the accepted range aligned with the native reader style.
+        saved.offset <= 2 * 1024 * 1024 && (26..=96).contains(&saved.px)).then_some(saved)
+}
+
+async fn switch_sources(core: &ReaderCore, state: &Path, id: &str, source_offset: usize)
+    -> Result<Value, Box<dyn Error>>
+{
+    let books = read_shelf(state)?;
+    let current = books.iter().find(|book| book.id == id).ok_or("shelf book is missing")?;
+    if current.binding.source == local_books::SOURCE { return Err("local books have no alternate source".into()); }
+    let sources = core.list_sources().await?;
+    let mut result = search_hits(core, None, &current.name, 1, Some(current), source_offset).await?;
+    let mut matches = Vec::new();
+    for binding in &current.previous_bindings {
+        if let Some(source) = sources.iter().find(|source| source.file_name == binding.source) {
+            matches.push(serde_json::to_value(SearchHit {
+                name: current.name.clone(), author: current.author.clone(), source: binding.source.clone(),
+                book_url: binding.book_url.clone(), source_name: source.name[..source.name.floor_char_boundary(255)].to_owned(),
+            })?);
+        }
+    }
+    let entries = result["books"].as_array_mut().ok_or("search response has no books")?;
+    for entry in entries.drain(..) {
+        let same = |row: &BookBinding| entry["source"] == row.source && entry["bookUrl"] == row.book_url;
+        if !current.previous_bindings.iter().any(same) &&
+            !books.iter().any(|row| row.id != id && (same(&row.binding) || row.previous_bindings.iter().any(same))) {
+            matches.push(entry);
+        }
+    }
+    let mut bytes = 0;
+    let mut count = 0;
+    for entry in &matches {
+        bytes += serde_json::to_vec(entry)?.len() + 1;
+        if bytes > MAX_RESPONSE - 1024 || count >= MAX_SEARCH_HITS { break; }
+        count += 1;
+    }
+    if count < matches.len() {
+        matches.truncate(count);
+        result["truncated"] = Value::Bool(true);
+    }
+    result["books"] = Value::Array(matches);
+    Ok(result)
+}
+
+#[derive(Serialize)]
+struct SwitchPlan {
+    target: BookBinding,
+    binding: String,
+    chapters: Vec<ChapterItem>,
+    suggested: Option<usize>,
+}
+
+async fn prepare_switch(core: &ReaderCore, state: &Path, id: &str, source: String, url: String,
+                        progress: &Path, strict_author: bool) -> Result<SwitchPlan, Box<dyn Error>>
+{
+    let books = read_shelf(state)?;
+    let current = books.iter().find(|book| book.id == id).ok_or("shelf book is missing")?;
+    let source_name = json_source_name(&source)?;
+    if source == current.binding.source { return Err("choose a different book source".into()); }
+    let target = if let Some(saved) = current.previous_bindings.iter().find(|row| row.source == source && row.book_url == url) {
+        saved.clone()
+    } else {
+        if !core.list_sources().await?.iter().any(|item| item.file_name == source && item.enabled) {
+            return Err("source is disabled or missing".into());
+        }
+        let detail = core.book_info(source_name, &url, None).await?;
+        let author_matches = title_key(&detail.author) == title_key(&current.author);
+        let authors_known = !detail.author.trim().is_empty() && !current.author.trim().is_empty();
+        if title_key(&detail.name) != title_key(&current.name) ||
+            (strict_author && !authors_known) || (authors_known && !author_matches) {
+            return Err("book title or author did not match".into());
+        }
+        BookBinding { source, book_url: url.clone(), toc_url: detail.toc_url.filter(|url| !url.is_empty()).unwrap_or(url) }
+    };
+    target.validate()?;
+    if books.iter().any(|book| book.id != id && book.owns(&target)) {
+        return Err("the target already belongs to a different shelf book".into());
+    }
+    let chapters = binding_toc(core, state, &target, reading_info(&current.name, &current.author)).await?;
+    let binding = current.binding.id()?;
+    let saved = read_bookmark(&bookmark_path(progress, id, &target.id()?)?, &target);
+    let existing = saved.and_then(|saved| chapters.iter().position(|chapter| chapter.url == saved.chapter));
+    let suggested = if existing.is_some() {
+        existing
+    } else if let Some(saved) = read_bookmark(&bookmark_path(progress, id, &binding)?, &current.binding) {
+        let old = &current.binding;
+        let scope = requested_catalog_scope(state, &old.source, &old.toc_url, Some(&old.book_url));
+        // An obsolete source rule may have been removed while its catalog is still on disk.
+        let previous = match core.kindle_cached_catalog(&old.source, &old.toc_url, scope).await {
+            Ok(Some(previous)) if validate_toc(&previous).is_ok() => Some(previous),
+            _ => binding_toc(core, state, old, reading_info(&current.name, &current.author)).await.ok(),
+        };
+        previous.and_then(|previous| matching_chapter(&previous, &chapters, &saved.chapter))
+    } else { None };
+    Ok(SwitchPlan { target, binding, chapters, suggested })
+}
+
+async fn batch_switch_book(core: &ReaderCore, state: &Path, id: String, binding: String, source: String,
+                           progress: &Path) -> Result<Value, Box<dyn Error>> {
+    let books = read_shelf(state)?;
+    let Some(book) = books.iter().find(|book| book.id == id) else {
+        return Ok(json!({"status":"changed"}));
+    };
+    let current = &book.binding;
+    if current.id()? != binding { return Ok(json!({"status":"changed"})); }
+    if current.source == local_books::SOURCE { return Ok(json!({"status":"local"})); }
+    if current.source == source { return Ok(json!({"status":"same"})); }
+
+    let available = core.list_sources().await?;
+    if !available.iter().any(|item| item.enabled && item.file_name == source) {
+        return Ok(json!({"status":"failed"}));
+    }
+    let mut previous = book.previous_bindings.iter().filter(|old| old.source == source);
+    let url = if let Some(old) = previous.next() {
+        if previous.next().is_some() { return Ok(json!({"status":"multiple"})); }
+        old.book_url.clone()
+    } else {
+        if book.author.trim().is_empty() { return Ok(json!({"status":"unmatched"})); }
+        let hits = search_hits(core, Some(&source), &book.name, 1, Some(book), 0).await?;
+        let candidates = hits["books"].as_array().ok_or("invalid search results")?;
+        match candidates.as_slice() {
+            [candidate] if hits["truncated"] != true => candidate["bookUrl"].as_str().ok_or("missing book URL")?.to_owned(),
+            [] if hits["successful"] == 0 => return Ok(json!({"status":"failed"})),
+            [] => return Ok(json!({"status":"unmatched"})),
+            _ => return Ok(json!({"status":"multiple"})),
+        }
+    };
+    let plan = prepare_switch(core, state, &id, source, url, progress, true).await?;
+    if plan.binding != binding { return Ok(json!({"status":"changed"})); }
+    let target_id = plan.target.id()?;
+    let (index, status) = match plan.suggested {
+        Some(index) => (index, "switched"),
+        None if book.last_opened == 0 &&
+            !bookmark_path(progress, &id, &binding)?.try_exists()? &&
+            !bookmark_path(progress, &id, &target_id)?.try_exists()? => (0, "unread"),
+        None => return Ok(json!({"status":"position"})),
+    };
+    let chapter = plan.chapters[index].url.clone();
+    // Reuse the single-book commit, which checks the target text before changing the binding.
+    read_switch(core, state, id, binding, plan.target, chapter, progress, false).await?;
+    Ok(json!({"status":status}))
+}
+
+async fn read_switch(core: &ReaderCore, state: &Path, id: String, binding: String, target: BookBinding,
+                     chapter: String, progress: &Path, manual: bool) -> Result<Value, Box<dyn Error>> {
+    target.validate()?;
+    let books = read_shelf(state)?;
+    let book = books.iter().find(|book| book.id == id).ok_or("shelf book is missing")?;
+    let current = &book.binding;
+    if current.id()? != binding || current.source == target.source {
+        return Err("book source changed before the switch".into());
+    }
+    let chapters = binding_toc(core, state, &target, reading_info(&book.name, &book.author)).await?;
+    let index = chapters.iter().position(|row| row.url == chapter).ok_or("chapter is absent from the target catalog")?;
+    let body = binding_content(core, state, &target, book, &chapters, index).await?;
+    if body.trim().is_empty() || body.len() > 2 * 1024 * 1024 || body.contains('\0') {
+        return Err("target chapter is empty or invalid".into());
+    }
+    let path = bookmark_path(progress, &id, &target.id()?)?;
+    let prior = read_bookmark(&path, &target);
+    let used_target = prior.as_ref().is_some_and(|saved| saved.chapter == chapter);
+    let source = read_bookmark(&bookmark_path(progress, &id, &binding)?, current);
+    let from = prior.as_ref().filter(|saved| saved.chapter == chapter).or(source.as_ref()).filter(|_| !manual || used_target);
+    let context = from.and_then(|old| old.context.as_str())
+        .filter(|text| !text.is_empty() && text.len() <= MAX_BOOKMARK_CONTEXT && !text.contains('\0'));
+    let bookmark = (!used_target).then(|| (path, Bookmark {
+        version: 1, source: target.source.clone(), toc: target.toc_url.clone(), chapter,
+        document: from.map_or_else(|| "0000000000000000".into(), |old| old.document.clone()),
+        offset: from.map_or(0, |old| old.offset), px: prior.as_ref().or(source.as_ref()).map_or(42, |old| old.px),
+        context: context.map_or(Value::Null, Value::from),
+        finished_chapter: None,
+    }));
+    update_shelf(state, ShelfUpdate::Switch { id, current: current.clone(), target, bookmark })
+}
+
+async fn binding_toc(core: &ReaderCore, state: &Path, binding: &BookBinding, info: ReadingInfo) -> Result<Vec<ChapterItem>, ReaderCoreError> {
+    let scope = requested_catalog_scope(state, &binding.source, &binding.toc_url, Some(&binding.book_url));
+    with_reading_context(Some(&binding.book_url), Some(&binding.toc_url), None, info,
+        core.kindle_legado_toc(&binding.source, &binding.toc_url, false, scope, validate_toc)).await
+}
+
+async fn binding_content(
+    core: &ReaderCore, state: &Path, binding: &BookBinding, book: &ShelfBook,
+    chapters: &[ChapterItem], index: usize,
+) -> Result<String, ReaderCoreError> {
+    let info = catalog_info(&book.name, &book.author, chapters, index);
+    read_book_chapter(core, state, &binding.source, Some(&binding.book_url), Some(&binding.toc_url),
+                      &chapters[index].url, info, false).await.map(|chapter| chapter.body)
+}
+
+async fn read_book_chapter(
+    core: &ReaderCore, state: &Path, source: &str, book: Option<&str>, toc: Option<&str>,
+    url: &str, info: ReadingInfo, refresh: bool,
+) -> Result<KindleChapter, ReaderCoreError> {
+    let scope = if refresh {
+        KindleCacheScope { book_url: book.filter(|url| !url.is_empty()), ..Default::default() }
+    } else {
+        chapter_cache_scope(core, state, source, book, toc, url).await
+    };
+    let next = info.next_chapter.clone();
+    with_reading_context(scope.book_url, toc, Some(url), info,
+        core.kindle_chapter_content(source, url, next.as_deref(), refresh, scope)).await
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SourceImportError {
+    #[error("inbox/sources.json was not found")]
+    Missing,
+    #[error("failed to read inbox/sources.json")]
+    Read,
+    #[error("source file exceeds 16 MiB")]
+    TooLarge,
+    #[error("source file has invalid UTF-8 or UTF-16 encoding")]
+    Encoding,
+    #[error("invalid source JSON at line {0}, column {1}")]
+    Json(usize, usize),
+    #[error("expected a book source object or an array of book sources")]
+    Format,
+    #[error("no valid book source entries")]
+    Empty,
+}
+
+impl SourceImportError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Missing => "SOURCE_IMPORT_MISSING",
+            Self::Read => "SOURCE_IMPORT_READ",
+            Self::TooLarge => "SOURCE_IMPORT_TOO_LARGE",
+            Self::Encoding => "SOURCE_IMPORT_ENCODING",
+            Self::Json(..) => "SOURCE_IMPORT_JSON",
+            Self::Format => "SOURCE_IMPORT_FORMAT",
+            Self::Empty => "SOURCE_IMPORT_EMPTY",
+        }
+    }
+}
+
+fn read_source_import(inbox: &Path) -> Result<Value, SourceImportError> {
+    if !inbox.is_absolute() {
+        return Err(SourceImportError::Read);
+    }
+    let file = File::open(inbox.join("sources.json")).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => SourceImportError::Missing,
+        _ => SourceImportError::Read,
+    })?;
+    let size = file.metadata().map_err(|_| SourceImportError::Read)?.len();
+    if size > MAX_SOURCE_IMPORT_BYTES as u64 {
+        return Err(SourceImportError::TooLarge);
+    }
+    let mut data = Vec::with_capacity(size as usize + 1);
+    file.take((MAX_SOURCE_IMPORT_BYTES + 1) as u64).read_to_end(&mut data)
+        .map_err(|_| SourceImportError::Read)?;
+    parse_source_import(&data)
+}
+
+fn parse_source_import(data: &[u8]) -> Result<Value, SourceImportError> {
+    if data.len() > MAX_SOURCE_IMPORT_BYTES {
+        return Err(SourceImportError::TooLarge);
+    }
+    let text;
+    let input = match data {
+        [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] => {
+            if rest.len() % 2 != 0 { return Err(SourceImportError::Encoding); }
+            let little_endian = data[0] == 0xff;
+            let words = rest.chunks_exact(2).map(|pair| {
+                let bytes = [pair[0], pair[1]];
+                if little_endian { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) }
+            });
+            text = char::decode_utf16(words).collect::<Result<String, _>>()
+                .map_err(|_| SourceImportError::Encoding)?;
+            text.as_str()
+        }
+        bytes => std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+            .map_err(|_| SourceImportError::Encoding)?,
+    };
+    if input.trim().is_empty() { return Err(SourceImportError::Empty); }
+    serde_json::from_str(input).map_err(|error| SourceImportError::Json(error.line(), error.column()))
+}
+
+fn source_import_items(sources: Value) -> Result<Vec<Value>, SourceImportError> {
+    match sources {
+        value @ Value::Object(_) => Ok(vec![value]),
+        Value::Array(items) => Ok(items),
+        _ => Err(SourceImportError::Format),
+    }
+}
+
+async fn import_sources(core: &ReaderCore, state: &Path, sources: Value) -> Result<Value, Box<dyn Error>> {
+    let items = source_import_items(sources)?;
+    let _lock = state_lock(state, "kindle-sources.lock")?;
+    let result = sync_edits::import_sources(core, state, items).await?;
+    if result["imported"].as_u64() == Some(0) {
+        return Err(SourceImportError::Empty.into());
+    }
+    Ok(result)
+}
+
+async fn replacement_origin(core: &ReaderCore, source: &str) -> Option<String> {
+    if source == local_books::SOURCE { return Some("loc_book".into()); }
+    let text = core.read_source(source, None).await.ok()?;
+    serde_json::from_str::<Value>(&text).ok()?["bookSourceUrl"].as_str().map(str::to_owned)
+}
+
+// Only scan_cached uses newline-delimited frames. One chapter per frame bounds
+// memory independently of book length. The normal final reply confirms the count.
+fn write_scan_frame(result: Result<Value, Box<dyn Error>>) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if let Ok(result) = result {
+        let data = serde_json::to_vec(&json!({"ok":true,"result":result}))?;
+        if data.len() <= MAX_RESPONSE {
+            out.write_all(&data)?;
+            return out.write_all(b"\n");
+        }
+    }
+    out.write_all(b"{\"ok\":false}\n")
+}
+
+async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<Value, Box<dyn Error>> {
+    match request {
+        Request::ReadingStatistics => android_history::statistics(state),
+        Request::AndroidTypography { inbox, exchange } => android_typography::run(&inbox, exchange),
+        Request::ImportLocalBooks { inbox } => local_books::import_inbox(state, &inbox),
+        Request::FixedPage { url, index, view, raw } => fixed_pages::render(state, &url, index, view, raw),
+        Request::UploadBooks { address, netmask } => upload::serve(state, address, netmask).await,
+        Request::Import { sources } => import_sources(core, state, sources).await,
+        Request::ImportSourcesFile { inbox } => import_sources(core, state, read_source_import(&inbox)?).await,
+        Request::ImportSourcesUrl { url, subscribe } => source_tools::import_link(core, state, &url, subscribe).await,
+        Request::SourceView { filter } => source_tools::view(core, filter).await,
+        Request::SetSourceGroup { sources, group } => source_tools::assign(core, state, sources, group).await,
+        Request::SourceEdit { source, revision, field, value } =>
+            source_tools::edit(core, state, &source, revision, field, value).await,
+        Request::UpdateSettings { hours, remove } => source_tools::settings(state, hours, remove),
+        Request::UpdateTick { subscription } => source_tools::tick(core, state, subscription).await,
+        Request::Storage { .. } | Request::Dictionary { .. } | Request::ResumeWebdavBook { .. } => unreachable!(),
+        Request::Sources => {
+            let list = core.list_sources().await?;
+            let sources: Vec<_> = list.into_iter().filter(|item| json_source_name(&item.file_name).is_ok())
+                .map(|item| json!({"source": item.file_name, "name": item.name, "enabled": item.enabled,
+                    "version": item.version, "capabilities": item.capabilities}))
+                .collect();
+            Ok(json!(sources))
+        }
+        Request::SetSource { source, enabled } => {
+            let _lock = state_lock(state, "kindle-sources.lock")?;
+            core.toggle_source(json_source_name(&source)?, enabled, None).await?;
+            sync_edits::SourceChanges::load(state)?.record(state)?;
+            Ok(json!({ "enabled": enabled }))
+        }
+        Request::DeleteSources { sources } => {
+            let names = sources.iter().map(|name| json_source_name(name)).collect::<Result<HashSet<_>, _>>()?;
+            let _lock = state_lock(state, "kindle-sources.lock")?;
+            let mut changes = sync_edits::SourceChanges::load(state)?;
+            let mut deleted = Vec::new();
+            let mut failed = 0;
+            for item in core.list_sources().await? {
+                if !names.contains(item.file_name.as_str()) { continue; }
+                match core.delete_source(&item.file_name, None).await {
+                    Ok(()) => {
+                        let key = sync::digest(item.url.as_bytes());
+                        changes.retired.insert(key.clone(), item.file_name);
+                        deleted.push(key);
+                    }
+                    Err(error) => {
+                        eprintln!("could not delete source {}: {error}", item.file_name);
+                        failed += 1;
+                    }
+                }
+            }
+            let removed = deleted.len();
+            if removed > 0 { changes.record(state)?; }
+            sync_edits::membership(state, sync_edits::SOURCES, deleted, true)?;
+            Ok(json!({ "removed": removed, "failed": failed }))
+        }
+        Request::Search { source, key, page } => {
+            if key.trim().is_empty() || page < 1 {
+                return Err("search requires a keyword and a positive page".into());
+            }
+            let source = json_source_name(&source)?;
+            if !core.list_sources().await?.iter().any(|item| item.file_name == source && item.enabled) {
+                return Err("source is disabled or missing".into());
+            }
+            Ok(serde_json::to_value(core.search(source, &key, page, None).await?)?)
+        }
+        Request::SearchSources { source, key, page, source_offset } => {
+            search_hits(core, source.as_deref(), &key, page, None, source_offset).await
+        }
+        Request::TestSource { source, key } => test_source(core, &source, &key).await,
+        Request::Detail { source, url, fetch_cover, from_search } => {
+            // Give the detail reply time to reach the UI before its 30-second deadline.
+            let cover_deadline = Instant::now() + Duration::from_secs(24);
+            let source = json_source_name(&source)?;
+            let detail = if from_search {
+                core.kindle_book_info_from_search(source, &url).await?
+            } else {
+                core.book_info(source, &url, None).await?
+            };
+            let mut result = serde_json::to_value(&detail)?;
+            if fetch_cover {
+                let cover = covers::find(core, source, &url, &detail.name, &detail.author, detail.cover_url.as_deref());
+                if let Ok(Some(name)) = timeout_at(cover_deadline, cover).await {
+                    result["coverFile"] = json!(name);
+                }
+            }
+            Ok(result)
+        }
+        Request::Toc { source, url, book_url, book_name, book_author, refresh } => {
+            let result = if source == local_books::SOURCE {
+                local_books::toc(state, &url)?
+            } else {
+                let source = json_source_name(&source)?;
+                let scope = requested_catalog_scope(state, source, &url, book_url.as_deref());
+                let info = ReadingInfo { name: book_name.unwrap_or_default(), author: book_author.unwrap_or_default(),
+                                         ..Default::default() };
+                let chapters = with_reading_context(scope.book_url, Some(&url), None, info,
+                    core.kindle_legado_toc(source, &url, refresh, scope, validate_toc)).await?;
+                serde_json::to_value(chapters)?
+            };
+            Ok(result)
+        }
+        Request::PreviewBookLink { text } => book_link::preview(core, state, &text).await,
+        Request::ScanCached { source, book_url, toc_url, urls } => {
+            if urls.is_empty() || urls.len() > 512 { return Err("invalid chapter batch".into()); }
+            if source == local_books::SOURCE {
+                local_books::scan(state, &urls, write_scan_frame)?;
+            } else {
+                let name = json_source_name(&source)?;
+                for url in &urls {
+                    let scope = chapter_cache_scope(core, state, name, book_url.as_deref(), toc_url.as_deref(), url).await;
+                    let result = match core.kindle_cached_chapter(name, url, scope).await {
+                        Some(chapter) => json!({"bodyBase64":BASE64.encode(chapter.body),"footnotes":chapter.footnotes}),
+                        None => json!({"missing":true}),
+                    };
+                    write_scan_frame(Ok(result))?;
+                }
+            }
+            Ok(json!({"scanned":urls.len()}))
+        }
+        Request::Content { source, url, next, book_url, toc_url, shelf_id, cache_only, cached_read, refresh,
+                           accept_body_base64, mark_read, book_name, book_author, chapter_name, chapter_index, chapter_vip } => {
+            let (mut result, title_image) = if source == local_books::SOURCE {
+                (local_books::content(state, &url)?, None)
+            } else {
+                let name = json_source_name(&source)?;
+                let chapter = if cached_read {
+                    let scope = chapter_cache_scope(core, state, name, book_url.as_deref(),
+                        toc_url.as_deref(), &url).await;
+                    let Some(content) = core.kindle_cached_chapter(name, &url, scope).await else {
+                        return Ok(json!({ "missing": true }));
+                    };
+                    content
+                } else {
+                    let info = ReadingInfo {
+                        name: book_name.unwrap_or_default(), author: book_author.unwrap_or_default(),
+                        chapter_title: chapter_name.unwrap_or_default(), chapter_index: chapter_index.unwrap_or(0),
+                        is_vip: chapter_vip.unwrap_or(false), next_chapter: next,
+                    };
+                    read_book_chapter(core, state, name, book_url.as_deref(),
+                        toc_url.as_deref(), &url, info, refresh).await?
+                };
+                if chapter.body.trim().is_empty() { return Err("empty chapter content".into()); }
+                let mut result = json!({"body": chapter.body});
+                if !cache_only && reviews::ChapterLink::parse(&url).is_err() {
+                    if let Some(source) = source_reviews::load(core, name).await {
+                        let flags = source.flags();
+                        if flags != 0 { result["reviewFlags"] = json!(flags); }
+                    }
+                }
+                if let Some(notes) = chapter.footnotes { result["footnotes"] = notes; }
+                if let Some(title) = chapter.title { result["chapterPageTitle"] = title.into(); }
+                (result, chapter.title_image_base64.map(|image| {
+                    (image, chapter.title_image_options, chapter.title_image_action)
+                }))
+            };
+            // A cached chapter must fit the same reply as an interactive read.
+            if !fits_response(&result)? {
+                if !accept_body_base64 {
+                    return Err(ChapterEncodingRequired.into());
+                }
+                let body = result.as_object_mut().expect("chapter result").remove("body");
+                let body = body.as_ref().and_then(Value::as_str).ok_or("response exceeds 4 MiB")?;
+                result["bodyBase64"] = BASE64.encode(body).into();
+                if !fits_response(&result)? {
+                    return Err("response exceeds 4 MiB".into());
+                }
+            }
+            if cache_only {
+                return Ok(json!({ "cached": true }));
+            }
+            if let Some((image, options, action)) = title_image {
+                result["chapterTitleImageBase64"] = image.into();
+                if let Some(options) = options { result["chapterTitleImageOptions"] = options; }
+                if let Some(action) = action { result["chapterTitleImageAction"] = action.into(); }
+                if !fits_response(&result)? {
+                    let result = result.as_object_mut().expect("chapter reply is an object");
+                    result.remove("chapterTitleImageBase64");
+                    result.remove("chapterTitleImageOptions");
+                    result.remove("chapterTitleImageAction");
+                }
+            }
+            if cached_read {
+                return Ok(result);
+            }
+            if mark_read && source != local_books::SOURCE {
+                if let Some(book_url) = book_url.as_deref().filter(|url| !url.is_empty()) {
+                    if let Err(error) = shelf_catalog::mark_read(state, &source, book_url, &url) {
+                        eprintln!("could not record chapter read: {error}");
+                    }
+                }
+            }
+            if let Some(id) = shelf_id {
+                if let Err(error) = update_shelf(state, ShelfUpdate::Open { id, binding: None }) {
+                    eprintln!("could not record shelf recency: {error}");
+                }
+            }
+            Ok(result)
+        }
+        Request::ChapterTitlePhoto { source, url, book_url, toc_url, book_name, book_author,
+                                     chapter_name, chapter_index, chapter_vip, next, action } => {
+            let source = json_source_name(&source)?;
+            let scope = chapter_cache_scope(core, state, source, book_url.as_deref(), toc_url.as_deref(), &url).await;
+            let info = ReadingInfo { name: book_name.unwrap_or_default(), author: book_author.unwrap_or_default(),
+                                     is_vip: chapter_vip.unwrap_or(false), next_chapter: next, ..Default::default() };
+            match with_reading_context(scope.book_url, toc_url.as_deref(), Some(&url), info,
+                core.kindle_chapter_title_photo(source, &url, scope, toc_url.as_deref(),
+                                                &chapter_name, chapter_index, &action)).await? {
+                Some(image) => Ok(json!({ "chapterTitleImageBase64": image })),
+                None => Ok(json!({})),
+            }
+        }
+        Request::CacheInfo { source, url, kind, book_url, toc_url } => {
+            let source = json_source_name(&source)?;
+            let is_chapter = matches!(kind, CacheKind::Content);
+            let scope = if is_chapter {
+                chapter_cache_scope(core, state, source, book_url.as_deref(), toc_url.as_deref(), &url).await
+            } else {
+                requested_catalog_scope(state, source, &url, book_url.as_deref())
+            };
+            Ok(core.kindle_cache_info(source, &url, is_chapter, scope).await?)
+        }
+        Request::ReviewMarks { source, url, book_url, toc_url, book_name, book_author,
+                               chapter_name, chapter_index, chapter_vip, next } => {
+            let info = ReadingInfo {
+                name: book_name.unwrap_or_default(), author: book_author.unwrap_or_default(),
+                chapter_title: chapter_name.unwrap_or_default(), chapter_index: chapter_index.unwrap_or(0),
+                is_vip: chapter_vip.unwrap_or(false), next_chapter: next,
+            };
+            let chapter = read_book_chapter(core, state, json_source_name(&source)?, book_url.as_deref(),
+                toc_url.as_deref(), &url, info, false).await?;
+            if let Ok(link) = reviews::ChapterLink::parse(&url) {
+                reviews::marks(link, &chapter.body).await
+            } else {
+                source_reviews::load(core, &source).await.ok_or("missing review rule")?
+                    .marks(&url, book_url.as_deref().unwrap_or_default(), &chapter.body).await
+            }
+        }
+        Request::Reviews { url, paragraph, page, source, book_url, reply_to } => {
+            if let Ok(link) = reviews::ChapterLink::parse(&url) {
+                if reply_to.is_some() { return Err("unexpected reply target".into()); }
+                reviews::comments(state, link, paragraph, page).await
+            } else {
+                source_reviews::load(core, source.as_deref().ok_or("missing review source")?).await
+                    .ok_or("missing review rule")?
+                    .list(&url, book_url.as_deref().unwrap_or_default(), paragraph, page, reply_to).await
+            }
+        }
+        Request::ReviewReplies { url, comment, page } => {
+            reviews::replies(state, reviews::ChapterLink::parse(&url)?, comment, page).await
+        }
+        Request::ClearBookCache { id, binding, progress } => clear_book_cache(core, state, &id, &binding, &progress).await,
+        Request::Shelf => update_shelf(state, ShelfUpdate::Read),
+        Request::ShelfView => shelf_groups::view(state),
+        Request::RefreshShelfCatalog { id, binding, batch } => shelf_catalog::refresh(core, state, &id, &binding, batch).await,
+        Request::SetShelfRefresh { id, binding, skip } => shelf_catalog::set_refresh(state, &id, &binding, skip),
+        Request::ExportCachedBook { id, binding, inbox, format } =>
+            book_export::export(core, state, &inbox, &id, &binding, format).await,
+        Request::ListAndroidBooks { config, folder, offset, page_size } =>
+            android_books::list(&config, &folder, offset, page_size).await,
+        Request::ListAndroidProgress { config, offset } => android_books::list_progress(&config, offset).await,
+        Request::ImportAndroidBook { config, path, report_progress } =>
+            android_books::download(state, &config, &path, report_progress).await,
+        Request::DownloadAllCloudBooks { config, folder, report_progress } =>
+            android_books::download_all(state, &config, &folder, report_progress).await,
+        Request::UploadAndroidBook { config, id, binding } => android_books::upload(state, &config, &id, &binding).await,
+        Request::ShelfEdit { edit } => shelf_groups::edit(state, edit),
+        Request::ShelfExchange { inbox, progress, exchange } =>
+            shelf_exchange::run(core, state, &inbox, progress.as_deref(), exchange).await,
+        Request::CheckWebdav { config } => sync::check(&config).await,
+        Request::SyncWebdav { config, progress, background, shelf_data, checkpoint } =>
+            sync::sync(core, state, &config, &progress, background, shelf_data, checkpoint).await,
+        Request::TransferWebdavBook { config, progress, id, binding, upload, temporary } =>
+            sync::transfer_book(state, &config, &progress, &id, &binding, upload, temporary).await,
+        Request::KeepWebdavBook { id, binding } => local_books::keep_download(state, id, binding),
+        Request::PublishWebdavBooks { config } => sync::publish_originals(state, &config).await,
+        Request::AndroidProgress { config, progress, id, binding, push, confirm, pairing, auto_sync, auto_profile } =>
+            match android_sync::transfer(core, state, &config, &progress, &id, &binding, push, confirm.as_deref(),
+                                         pairing, auto_sync, auto_profile.as_deref()).await {
+                Err(error) if error.is::<android_replacements::RuleLimit>() => Ok(json!({"status":"phone_rules_limit"})),
+                result => result,
+            },
+        Request::SyncPositions { id, binding, progress } => sync::select(state, &progress, &id, &binding, None),
+        Request::ChooseSyncPosition { id, binding, progress, revision } =>
+            sync::select(state, &progress, &id, &binding, Some(&revision)),
+        Request::ShelfCover { id, binding } => shelf_cover(core, state, &id, &binding).await,
+        Request::SetShelfCover { id, binding, inbox, edit } => set_shelf_cover(state, &inbox, &id, &binding, edit),
+        Request::ShelfIntro { id, binding, full } => shelf_intro(core, state, &id, &binding, full).await,
+        Request::ShelfDetails { id, binding } => shelf_details(core, state, &id, &binding).await,
+        Request::AddBook { book } => {
+            json_source_name(&book.binding.source)?;
+            update_shelf(state, ShelfUpdate::Add(book))
+        }
+        Request::MarkBookOpened { id, binding } => update_shelf(state, ShelfUpdate::Open { id, binding: Some(binding) }),
+        Request::RemoveBook { id, binding, delete_local } =>
+            remove_shelf_books(state, &[shelf_groups::BookRef { id, binding }], delete_local),
+        Request::SwitchBook { id, current, target } => {
+            update_shelf(state, ShelfUpdate::Switch { id, current, target, bookmark: None })
+        }
+        Request::SwitchSources { id, source_offset } => switch_sources(core, state, &id, source_offset).await,
+        Request::PrepareSwitch { id, source, url, progress } =>
+            Ok(serde_json::to_value(prepare_switch(core, state, &id, source, url, &progress, false).await?)?),
+        Request::BatchSwitchBook { id, binding, source, progress } =>
+            timeout(Duration::from_secs(26), batch_switch_book(core, state, id, binding, source, &progress)).await?,
+        Request::ReadSwitch { id, binding, target, chapter, progress, manual } => {
+            read_switch(core, state, id, binding, target, chapter, &progress, manual).await
+        }
+    }
+}
+
+async fn run() -> Result<Value, Box<dyn Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let state = PathBuf::from(args.next().ok_or("usage: kindle-worker STATE_DIR")?);
+    if !state.is_absolute() || args.next().is_some() {
+        return Err("expected one absolute state directory".into());
+    }
+    let mut input = Vec::new();
+    io::stdin().take((MAX_REQUEST + 1) as u64).read_to_end(&mut input)?;
+    if input.len() > MAX_REQUEST {
+        return Err("request exceeds 1 MiB".into());
+    }
+    let request = serde_json::from_slice(&input)?;
+    // Keep the lock outside the directory swapped during restore. A new worker
+    // must not recreate data/source-state in the gap between the two renames.
+    let lock_root = if state.ends_with("data/source-state") {
+        state.parent().unwrap().parent().unwrap()
+    } else { &state };
+    fs::create_dir_all(lock_root)?;
+    let guard = open_state_lock(lock_root, ".kindle-maintenance.lock")?;
+    if let Request::Storage { action } = request {
+        guard.try_lock()?;
+        return maintenance::run(&state, &action);
+    }
+    guard.try_lock_shared()?;
+    if let Request::Dictionary { action, id } = request {
+        return dictionaries::run(&state, &action, id);
+    }
+    // Reading the two WebDAV snapshots needs no source database. Avoid
+    // contending with the foreground TOC worker for reader-init.lock.
+    if let Request::ResumeWebdavBook { config, progress, id, binding } = request {
+        return sync::resume_book(&state, &config, &progress, &id, &binding).await;
+    }
+    let core = init_core(&state).await?;
+    dispatch(&core, &state, request).await
+}
+
+async fn init_core(state: &Path) -> Result<ReaderCore, Box<dyn Error>> {
+    let mut options = ReaderCoreOptions::new(state);
+    options.request_timeout_secs = 15;
+    fs::create_dir_all(&state)?;
+    let core = {
+        // Fresh workers can reach SQLite migration concurrently on an empty application directory.
+        let _lock = state_lock(&state, "reader-init.lock")?;
+        ReaderCore::new(options).await?
+    };
+    set_js_engine_timeout_secs(JS_TIMEOUT_SECONDS);
+    Ok(core)
+}
+
+fn retry_seconds(error: &ReaderCoreError) -> Option<u64> {
+    if let ReaderCoreError::App(AppError::Internal(source)) = error {
+        return source.downcast_ref::<SourceHttpRateLimited>().map(|limit| limit.seconds_remaining());
+    }
+    None
+}
+
+fn error_code(error: &ReaderCoreError) -> &'static str {
+    if let ReaderCoreError::App(AppError::Internal(source)) = error {
+        // Legacy rules call the HTTP client through anyhow before reaching ReaderCore.
+        if source.is::<reqwest::Error>() || source.is::<BookScriptNetworkError>() {
+            return "NETWORK_FAILED";
+        }
+        if source.is::<SourceHttpRateLimited>() {
+            return "RATE_LIMITED";
+        }
+        let oversized = source.downcast_ref::<SourceHttpBodyTooLarge>();
+        let http_status = source.downcast_ref::<BookPageHttpStatus>().map(|status| status.0)
+            .or_else(|| oversized.map(|error| error.0));
+        if let Some(status) = http_status {
+            return match status {
+                401 => "SOURCE_LOGIN_REQUIRED",
+                429 => "RATE_LIMITED",
+                200..=299 if oversized.is_some() => "SOURCE_PAGE_TOO_LARGE",
+                _ => "SOURCE_HTTP_FAILED",
+            };
+        }
+        if source.is::<BookPageWebView>() {
+            return "WEBVIEW_REQUIRED";
+        }
+        if source.is::<BookVerificationRequired>() {
+            return "SOURCE_VERIFICATION_REQUIRED";
+        }
+        if source.is::<BookLoginCheckFailed>() {
+            return "SOURCE_LOGIN_CHECK_FAILED";
+        }
+        if source.is::<BookRuleJsTimeout>() {
+            return "SCRIPT_TIMEOUT";
+        }
+        if source.downcast_ref::<io::Error>().is_some_and(|error| error.kind() == io::ErrorKind::StorageFull) {
+            return "STORAGE_FULL";
+        }
+        if source.to_string().starts_with("JS Exception:") {
+            return "SOURCE_SCRIPT_FAILED";
+        }
+    }
+    error.code()
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> io::Result<()> {
+    let response = match run().await {
+        Ok(result) => json!({ "ok": true, "result": result }),
+        Err(error) => match error.downcast_ref::<ReaderCoreError>() {
+            Some(core) => {
+                let mut response = json!({ "ok": false, "error": core.to_string(), "errorCode": error_code(core) });
+                if let Some(seconds) = retry_seconds(core) { response["retryAfterSeconds"] = json!(seconds); }
+                response
+            }
+            None if error.is::<ChapterEncodingRequired>() =>
+                json!({ "ok": false, "error": error.to_string(), "errorCode": "CHAPTER_ENCODING_REQUIRED" }),
+            None if error.is::<reader_core::service::sync_webdav::StrongEtagRequired>() =>
+                json!({ "ok": false, "error": error.to_string(), "errorCode": "WEBDAV_STRONG_ETAG_REQUIRED" }),
+            None => {
+                if let Some(import) = error.downcast_ref::<SourceImportError>() {
+                    json!({ "ok": false, "error": import.to_string(), "errorCode": import.code() })
+                } else if let Some(import) = error.downcast_ref::<dictionaries::ImportError>() {
+                    json!({ "ok": false, "error": import.to_string(), "errorCode": import.code() })
+                } else if let Some(access) = error.downcast_ref::<sync::WebDavAccessError>() {
+                    json!({ "ok": false, "error": access.to_string(), "errorCode": access.code(),
+                            "httpStatus": access.0.as_u16(), "httpMethod": access.1 })
+                } else if error.is::<sync::WebDavTimeout>() {
+                    json!({ "ok": false, "error": error.to_string(), "errorCode": "WEBDAV_TIMEOUT" })
+                } else {
+                    json!({ "ok": false, "error": error.to_string() })
+                }
+            }
+        },
+    };
+    let data = serde_json::to_vec(&response)?;
+    let mut stdout = io::stdout().lock();
+    if data.len() > MAX_RESPONSE {
+        stdout.write_all(b"{\"ok\":false,\"error\":\"response exceeds 4 MiB\"}\n")
+    } else {
+        stdout.write_all(&data)?;
+        stdout.write_all(b"\n")
+    }
+}

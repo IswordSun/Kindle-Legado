@@ -1,0 +1,53 @@
+--- a/source/cbz/mucbz.c
++++ b/source/cbz/mucbz.c
+@@ -87,12 +87,20 @@
+ 	{
+ 		if (cbz_isdigit(*a) && cbz_isdigit(*b))
+ 		{
+-			x = *a++ - '0';
+-			while (cbz_isdigit(*a))
+-				x = x * 10 + *a++ - '0';
+-			y = *b++ - '0';
+-			while (cbz_isdigit(*b))
+-				y = y * 10 + *b++ - '0';
++			const char *start_a, *start_b;
++			size_t len_a, len_b;
++			while (*a == '0') a++;
++			while (*b == '0') b++;
++			start_a = a;
++			start_b = b;
++			while (cbz_isdigit(*a)) a++;
++			while (cbz_isdigit(*b)) b++;
++			len_a = a - start_a;
++			len_b = b - start_b;
++			if (len_a != len_b)
++				return len_a < len_b ? -1 : 1;
++			x = memcmp(start_a, start_b, len_a);
++			y = 0;
+ 		}
+ 		else
+ 		{
+@@ -111,7 +119,10 @@
+ static int
+ cbz_compare_page_names(const void *a, const void *b)
+ {
+-	return cbz_strnatcmp(*(const char **)a, *(const char **)b);
++	const char *left = *(const char **)a;
++	const char *right = *(const char **)b;
++	int order = cbz_strnatcmp(left, right);
++	return order ? order : strcmp(left, right);
+ }
+ 
+ static void
+@@ -128,7 +139,11 @@
+ 	for (i = 0; i < count; i++)
+ 	{
+ 		const char *name = fz_list_archive_entry(ctx, arch, i);
++		const char *base = name ? strrchr(name, '/') : NULL;
+ 		const char *ext = name ? strrchr(name, '.') : NULL;
++		base = base ? base + 1 : name;
++		if (!base || !*base || *base == '.' || !strncmp(name, "__MACOSX/", 9))
++			continue;
+ 		for (k = 0; cbz_ext_list[k]; k++)
+ 		{
+ 			if (ext && !fz_strcasecmp(ext, cbz_ext_list[k]))

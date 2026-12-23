@@ -1,0 +1,23 @@
+--- a/hw/arm/mt8113-bellatrix4.c
++++ b/hw/arm/mt8113-bellatrix4.c
+@@ -490,3 +490,5 @@
+     timer_del(bms->cfa_bypass_timer);
++    memory_region_set_enabled(&bms->soc->hwtcon.cfa_mailbox,
++                              qatomic_read(&bms->cfa_bypass));
+     qatomic_set(&bms->cfa_bypass_inflight, false);
+     qatomic_set(&bms->cfa_bypass_applied, false);
+@@ -859,4 +861,7 @@
+     memory_region_add_subregion(get_system_memory(), MT8113_RAM_BASE,
+                                 machine->ram);
++    /* The CFA mailbox overlays 32 bytes of the first guest RAM page.
++     * Monochrome guests use that page for ordinary kernel allocations. */
++    memory_region_set_enabled(&soc->hwtcon.cfa_mailbox, bms->cfa_bypass);
+     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&soc->hwtcon), 2,
+                             MT8113_HWTCON_CFA_MAILBOX_ADDR, 1);
+@@ -938,2 +943,6 @@
++    /* A running CFA hook still needs its mailbox until the next reset. */
++    if (value && bms->soc) {
++        memory_region_set_enabled(&bms->soc->hwtcon.cfa_mailbox, true);
++    }
+     qatomic_set(&bms->cfa_bypass, value);
+     if (!bms->cfa_bypass_timer) {

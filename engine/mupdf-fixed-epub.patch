@@ -1,0 +1,23 @@
+--- a/include/mupdf/html.h
++++ b/include/mupdf/html.h
+@@ -41,7 +41,8 @@
+ 	FZ_HTML_FLAVOR_DEFAULT = 0,
+ 	FZ_HTML_FLAVOR_MOBI = 1,
+ 	FZ_HTML_FLAVOR_MARKDOWN = 2,
+-	FZ_HTML_FLAVOR_FICTIONBOOK2 = 3
++	FZ_HTML_FLAVOR_FICTIONBOOK2 = 3,
++	FZ_HTML_FLAVOR_FIXED_EPUB = 4
+ } fz_html_flavor;
+ 
+ typedef struct
+--- a/source/html/html-parse.c
++++ b/source/html/html-parse.c
+@@ -2171,6 +2171,8 @@
+ 		{
+ 			g.is_fb2 = 0;
+ 			fz_parse_css(ctx, g.css, html_default_css, "<default:html>");
++			if (flavor == FZ_HTML_FLAVOR_FIXED_EPUB)
++				fz_parse_css(ctx, g.css, "@page{margin:0}body{margin:8px}", "<default:fixed-epub>");
+ 			if (flavor == FZ_HTML_FLAVOR_MOBI)
+ 				fz_parse_css(ctx, g.css, mobi_default_css, "<default:mobi>");
+ 			/* Our markdown overrides count as the publisher_css for md files. */

@@ -1,0 +1,112 @@
+--- a/include/mupdf/fitz/util.h
++++ b/include/mupdf/fitz/util.h
+@@ -175,6 +175,7 @@
+ 	Parse an SVG document into a display-list.
+ */
+ fz_display_list *fz_new_display_list_from_svg_xml(fz_context *ctx, fz_xml_doc *xmldoc, fz_xml *xml, const char *base_uri, fz_archive *dir, float *w, float *h);
++fz_display_list *fz_new_display_list_from_svg_xml_with_links(fz_context *ctx, fz_xml_doc *xmldoc, fz_xml *xml, const char *base_uri, fz_archive *dir, float *w, float *h, fz_link **links, unsigned limit, size_t max_uri);
+
+ /**
+ 	Create a scalable image from an SVG document.
+--- a/source/svg/svg-imp.h
++++ b/source/svg/svg-imp.h
+@@ -42,6 +42,9 @@
+ 	svg_cycle_list *cycle; /* for detecting mutual recursive <use> invocations */
+ 	fz_archive *zip; /* for locating external resources */
+ 	char base_uri[2048];
++	fz_link **links;
++	unsigned link_limit;
++	size_t max_link_uri;
+ };
+
+ const char *svg_lex_number(float *fp, const char *str);
+--- a/source/svg/svg-doc.c
++++ b/source/svg/svg-doc.c
+@@ -212,10 +212,19 @@
+ fz_display_list *
+ fz_new_display_list_from_svg_xml(fz_context *ctx, fz_xml_doc *xmldoc, fz_xml *xml, const char *base_uri, fz_archive *zip, float *w, float *h)
+ {
++	return fz_new_display_list_from_svg_xml_with_links(ctx, xmldoc, xml, base_uri, zip, w, h, NULL, 0, 0);
++}
++
++fz_display_list *
++fz_new_display_list_from_svg_xml_with_links(fz_context *ctx, fz_xml_doc *xmldoc, fz_xml *xml, const char *base_uri, fz_archive *zip, float *w, float *h, fz_link **links, unsigned limit, size_t max_uri)
++{
+ 	fz_document *doc;
+ 	fz_display_list *list = NULL;
+
+ 	doc = svg_open_document_with_xml(ctx, xmldoc, xml, base_uri, zip);
++	((svg_document *)doc)->links = links;
++	((svg_document *)doc)->link_limit = limit;
++	((svg_document *)doc)->max_link_uri = max_uri;
+ 	fz_try(ctx)
+ 	{
+ 		list = fz_new_display_list_from_page_number(ctx, doc, 0);
+--- a/source/svg/svg-run.c
++++ b/source/svg/svg-run.c
+@@ -1692,6 +1692,55 @@
+ }
+
+ static void
++svg_run_a(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, const svg_state *state)
++{
++	const char *href = fz_xml_att(root, "href");
++	fz_display_list *list = NULL;
++	fz_device *output = NULL;
++	fz_rect bounds = fz_empty_rect;
++	fz_link *prior;
++	if (!href) href = fz_xml_att(root, "xlink:href");
++	if (!doc->links || !doc->link_limit || !href || !*href || strlen(href) > doc->max_link_uri)
++	{
++		svg_run_g(ctx, dev, doc, root, state);
++		return;
++	}
++	/* Reuse the rendered geometry, including viewBox and group transforms. */
++	doc->link_limit--;
++	prior = *doc->links;
++	fz_var(list);
++	fz_var(output);
++	fz_try(ctx)
++	{
++		list = fz_new_display_list(ctx, fz_infinite_rect);
++		output = fz_new_list_device(ctx, list);
++		svg_run_g(ctx, output, doc, root, state);
++		fz_close_device(ctx, output);
++		fz_drop_device(ctx, output);
++		output = NULL;
++		output = fz_new_bbox_device(ctx, &bounds);
++		fz_run_display_list(ctx, list, output, fz_identity, fz_infinite_rect, NULL);
++		fz_close_device(ctx, output);
++		fz_run_display_list(ctx, list, dev, fz_identity, fz_infinite_rect, NULL);
++		if (fz_is_valid_rect(bounds) && !fz_is_empty_rect(bounds) && !fz_is_infinite_rect(bounds))
++		{
++			fz_link **tail = doc->links;
++			while (*tail != prior) tail = &(*tail)->next;
++			fz_link *link = fz_new_derived_link(ctx, fz_link, bounds, href);
++			link->next = prior;
++			*tail = link;
++		}
++	}
++	fz_always(ctx)
++	{
++		fz_drop_device(ctx, output);
++		fz_drop_display_list(ctx, list);
++	}
++	fz_catch(ctx)
++		fz_rethrow(ctx);
++}
++
++static void
+ svg_run_element(fz_context *ctx, fz_device *dev, svg_document *doc, fz_xml *root, const svg_state *state)
+ {
+ 	if (fz_xml_is_tag(root, "svg"))
+@@ -1699,6 +1748,9 @@
+
+ 	else if (fz_xml_is_tag(root, "g"))
+ 		svg_run_g(ctx, dev, doc, root, state);
++
++	else if (fz_xml_is_tag(root, "a"))
++		svg_run_a(ctx, dev, doc, root, state);
+
+ 	else if (fz_xml_is_tag(root, "title"))
+ 		;

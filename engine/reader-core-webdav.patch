@@ -1,0 +1,386 @@
+--- a/crates/reader-core/src/service/sync_webdav.rs
++++ b/crates/reader-core/src/service/sync_webdav.rs
+@@ -125,6 +125,17 @@
+     pub deferred_domains: Vec<String>,
+ }
+ 
++#[derive(Debug, thiserror::Error)]
++#[error("WebDAV did not provide a strong ETag")]
++pub struct StrongEtagRequired;
++
++#[derive(Debug, thiserror::Error)]
++#[error("WebDAV {method} failed: HTTP {status}")]
++pub struct WebDavStatusError {
++    pub method: &'static str,
++    pub status: StatusCode,
++}
++
+ #[derive(Clone)]
+ pub struct WebDavClient {
+     client: Client,
+@@ -180,8 +191,257 @@
+             )));
+         }
+         Ok(Some(res.json::<Value>().await?))
++    }
++
++    pub async fn base_collection_status(&self) -> Result<StatusCode, ReaderCoreError> {
++        let base = Url::parse(&self.config.base_url)
++            .map_err(|_| ReaderCoreError::Message("无效 WebDAV 地址".into()))?;
++        let method = Method::from_bytes(b"PROPFIND").expect("valid WebDAV method");
++        let response = self.request(method, append_segments(&base, &[], true)?)
++            .header("Depth", "0").send().await.map_err(reqwest::Error::without_url)?;
++        Ok(response.status())
++    }
++
++    /// Read a snapshot together with the strong validator required for a conditional update.
++    pub async fn get_versioned_domain(
++        &self,
++        domain: &str,
++        limit: usize,
++    ) -> Result<Option<(Value, reqwest::header::HeaderValue)>, ReaderCoreError> {
++        self.get_versioned_domain_as(domain, limit).await
++    }
++
++    /// Decode bounded domains without constructing an intermediate JSON tree.
++    pub async fn get_versioned_domain_as<T: serde::de::DeserializeOwned>(
++        &self, domain: &str, limit: usize,
++    ) -> Result<Option<(T, reqwest::header::HeaderValue)>, ReaderCoreError> {
++        self.get_versioned_json(self.domain_url(domain)?, limit).await
++    }
++
++    async fn get_versioned_json<T: serde::de::DeserializeOwned>(
++        &self, url: Url, limit: usize,
++    ) -> Result<Option<(T, reqwest::header::HeaderValue)>, ReaderCoreError> {
++        use reqwest::header::{ACCEPT_ENCODING, CACHE_CONTROL, ETAG};
++        use std::time::Duration;
++
++        let mut retry_weak_etag = true;
++        let (mut res, etag) = loop {
++            let mut request = self.request(Method::GET, url.clone())
++                .header(ACCEPT_ENCODING, "identity");
++            if !retry_weak_etag { request = request.header(CACHE_CONTROL, "no-cache"); }
++            let mut res = request.send().await?;
++            if resource_missing(&mut res).await { return Ok(None); }
++            ensure_success(res.status(), "GET")?;
++            let tags = res.headers().get_all(ETAG);
++            let mut values = tags.iter();
++            let etag = values.next().filter(|_| values.next().is_none());
++            let weak = etag.is_some_and(|value| value.as_bytes().get(..2)
++                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"W/")));
++            if retry_weak_etag && weak {
++                // Some servers issue a weak validator briefly after a write.
++                drop(res);
++                retry_weak_etag = false;
++                tokio::time::sleep(Duration::from_millis(1100)).await;
++                continue;
++            }
++            let etag = etag.filter(|value| {
++                let bytes = value.as_bytes();
++                if let Some(opaque) = bytes.strip_prefix(b"\"").and_then(|value| value.strip_suffix(b"\"")) {
++                    return opaque.iter().all(|&byte| byte >= 0x21 && byte != b'"' && byte != 0x7f);
++                }
++                // Nutstore and similar servers return a bare validator and compare
++                // If-Match verbatim. Preserve one unambiguous value as received.
++                !weak && !bytes.is_empty() && bytes.iter().all(|&byte|
++                    byte.is_ascii_graphic() && !matches!(byte, b'"' | b',' | b'*'))
++            }).cloned().ok_or_else(|| anyhow::Error::new(StrongEtagRequired))?;
++            break (res, etag);
++        };
++        let mut data = Vec::new();
++        while let Some(chunk) = res.chunk().await? {
++            if chunk.len() > limit - data.len() {
++                return Err(ReaderCoreError::Message("WebDAV 同步文件过大".into()));
++            }
++            data.extend_from_slice(&chunk);
++        }
++        Ok(Some((serde_json::from_slice(&data)?, etag)))
++    }
++
++    /// A false result means another writer won. The caller must read and merge again.
++    pub async fn put_versioned_domain(
++        &self,
++        domain: &str,
++        body: Vec<u8>,
++        expected: Option<&reqwest::header::HeaderValue>,
++    ) -> Result<bool, ReaderCoreError> {
++        if expected.is_none() {
++            self.ensure_data_collections().await?;
++        }
++        self.put_versioned_json(self.domain_url(domain)?, body, expected).await
++    }
++
++    async fn put_versioned_json(
++        &self, url: Url, body: Vec<u8>, expected: Option<&reqwest::header::HeaderValue>,
++    ) -> Result<bool, ReaderCoreError> {
++        use reqwest::header::{CONTENT_TYPE, IF_MATCH, IF_NONE_MATCH};
++        let mut request = self.request(Method::PUT, url)
++            .header(CONTENT_TYPE, "application/json").body(body);
++        request = if let Some(expected) = expected {
++            request.header(IF_MATCH, expected)
++        } else {
++            request.header(IF_NONE_MATCH, "*")
++        };
++        let res = request.send().await?;
++        if res.status() == StatusCode::PRECONDITION_FAILED {
++            return Ok(false);
++        }
++        ensure_success(res.status(), "PUT")?;
++        Ok(true)
++    }
++
++    fn android_root(&self, directory: &str) -> Result<(Url, Vec<String>), ReaderCoreError> {
++        let base = Url::parse(self.config.base_url.trim())
++            .map_err(|_| ReaderCoreError::Message("invalid Android WebDAV base URL".into()))?;
++        let segments = if directory.trim().is_empty() { Vec::new() } else { normalize_root_dir(directory)? };
++        Ok((base, segments))
++    }
++
++    fn android_base(&self, directory: &str) -> Result<(Url, Vec<String>), ReaderCoreError> {
++        let (base, mut segments) = self.android_root(directory)?;
++        segments.push("bookProgress".into());
++        Ok((base, segments))
++    }
++
++    fn android_progress_url(&self, directory: &str, filename: &str) -> Result<Url, ReaderCoreError> {
++        if filename.len() > 1024 || filename.contains(['/', '\\', '\0']) || !filename.ends_with(".json") {
++            return Err(ReaderCoreError::Message("invalid Android book progress filename".into()));
++        }
++        let (base, path) = self.android_base(directory)?;
++        let mut segments: Vec<_> = path.iter().map(String::as_str).collect();
++        segments.push(filename);
++        append_segments(&base, &segments, false)
++    }
++
++    pub async fn get_android_progress(
++        &self, directory: &str, filename: &str,
++    ) -> Result<Option<(Value, reqwest::header::HeaderValue)>, ReaderCoreError> {
++        self.get_versioned_json(self.android_progress_url(directory, filename)?, 16 * 1024).await
++    }
++
++    pub async fn put_android_progress(
++        &self, directory: &str, filename: &str, body: Vec<u8>, expected: Option<&reqwest::header::HeaderValue>,
++    ) -> Result<bool, ReaderCoreError> {
++        let url = self.android_progress_url(directory, filename)?;
++        if expected.is_none() {
++            let (mut folder, segments) = self.android_base(directory)?;
++            for segment in &segments {
++                folder = append_segments(&folder, &[segment], true)?;
++                self.ensure_collection(&folder).await?;
++            }
++        }
++        self.put_versioned_json(url, body, expected).await
++    }
++
++    fn android_book_url(
++        &self, directory: &str, path: &[String], collection: bool,
++    ) -> Result<Url, ReaderCoreError> {
++        if path.len() > 13 || (!collection && path.is_empty()) || path.iter().any(|segment|
++            segment.is_empty() || segment.len() > 255 || matches!(segment.as_str(), "." | "..") ||
++            segment.contains(['/', '\\']) || segment.chars().any(char::is_control)) {
++            return Err(ReaderCoreError::Message("invalid Android book path".into()));
++        }
++        let (base, root) = self.android_root(directory)?;
++        let mut segments: Vec<_> = root.iter().map(String::as_str).collect();
++        segments.push("books");
++        segments.extend(path.iter().map(String::as_str));
++        append_segments(&base, &segments, collection)
+     }
+ 
++    pub async fn list_android_books(
++        &self, directory: &str, folder: &[String],
++    ) -> Result<(Url, reqwest::Response), ReaderCoreError> {
++        let url = self.android_book_url(directory, folder, true)?;
++        self.list_android_collection(url).await
++    }
++
++    pub async fn list_android_progress(&self, directory: &str) -> Result<(Url, reqwest::Response), ReaderCoreError> {
++        let (base, path) = self.android_base(directory)?;
++        let segments: Vec<_> = path.iter().map(String::as_str).collect();
++        self.list_android_collection(append_segments(&base, &segments, true)?).await
++    }
++
++    async fn list_android_collection(&self, url: Url) -> Result<(Url, reqwest::Response), ReaderCoreError> {
++        let propfind = Method::from_bytes(b"PROPFIND").expect("WebDAV method");
++        let response = self.request(propfind, url.clone())
++            .header("Depth", "1")
++            .header(reqwest::header::CONTENT_TYPE, "application/xml; charset=utf-8")
++            .body(r#"<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/></prop></propfind>"#)
++            .send().await.map_err(reqwest::Error::without_url)?;
++        Ok((url, response))
++    }
++
++    pub async fn open_android_book(
++        &self, directory: &str, path: &[String],
++    ) -> Result<Option<reqwest::Response>, ReaderCoreError> {
++        self.open_original(self.android_book_url(directory, path, false)?).await
++    }
++
++    pub async fn put_android_book(
++        &self, directory: &str, filename: String, body: reqwest::Body, length: u64,
++    ) -> Result<bool, ReaderCoreError> {
++        let url = self.android_book_url(directory, &[filename], false)?;
++        let (mut folder, mut segments) = self.android_root(directory)?;
++        segments.push("books".into());
++        for segment in &segments {
++            folder = append_segments(&folder, &[segment], true)?;
++            self.ensure_collection(&folder).await?;
++        }
++        self.put_original(url, body, length).await
++    }
++
++    fn book_file_url(&self, filename: &str) -> Result<Url, ReaderCoreError> {
++        let (hash, extension) = filename.split_once('.').unwrap_or_default();
++        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) ||
++            !matches!(extension, "epub" | "txt" | "fb2" | "fbz" | "mobi" | "azw3" | "pdf" | "cbz" | "html" | "docx" | "rtf") {
++            return Err(ReaderCoreError::Message("invalid WebDAV book file name".into()));
++        }
++        append_segments(&self.data_root_url()?, &["files_v1", filename], false)
++    }
++
++    pub async fn open_book_file(&self, filename: &str) -> Result<Option<reqwest::Response>, ReaderCoreError> {
++        self.open_original(self.book_file_url(filename)?).await
++    }
++
++    async fn open_original(&self, url: Url) -> Result<Option<reqwest::Response>, ReaderCoreError> {
++        let mut res = self.request(Method::GET, url)
++            .header(reqwest::header::ACCEPT_ENCODING, "identity")
++            .timeout(std::time::Duration::from_secs(1800)).send().await?;
++        if resource_missing(&mut res).await { return Ok(None); }
++        ensure_success(res.status(), "GET")?;
++        Ok(Some(res))
++    }
++
++    pub async fn put_book_file(
++        &self, filename: &str, body: reqwest::Body, length: u64,
++    ) -> Result<bool, ReaderCoreError> {
++        self.ensure_data_collections().await?;
++        let folder = append_segments(&self.data_root_url()?, &["files_v1"], true)?;
++        self.ensure_collection(&folder).await?;
++        self.put_original(self.book_file_url(filename)?, body, length).await
++    }
++
++    async fn put_original(&self, url: Url, body: reqwest::Body, length: u64) -> Result<bool, ReaderCoreError> {
++        use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH};
++        let res = self.request(Method::PUT, url)
++            .header(IF_NONE_MATCH, "*")
++            .header(CONTENT_TYPE, "application/octet-stream")
++            .header(CONTENT_LENGTH, length)
++            .timeout(std::time::Duration::from_secs(1800))
++            .body(body).send().await?;
++        if res.status() == StatusCode::PRECONDITION_FAILED { return Ok(false); }
++        ensure_success(res.status(), "PUT")?;
++        Ok(true)
++    }
++
+     async fn ensure_data_collections(&self) -> Result<(), ReaderCoreError> {
+         self.ensure_collection(&self.root_url).await?;
+         self.ensure_collection(&self.data_root_url()?).await?;
+@@ -198,21 +458,17 @@
+     async fn propfind_exists(&self, url: &Url) -> Result<bool, ReaderCoreError> {
+         let propfind = Method::from_bytes(b"PROPFIND")
+             .map_err(|err| ReaderCoreError::Message(format!("无效 WebDAV 方法: {err}")))?;
+-        let res = self
++        let mut res = self
+             .request(propfind, url.clone())
+             .header("Depth", "0")
+             .send()
+             .await?;
+-        if res.status() == StatusCode::NOT_FOUND {
+-            return Ok(false);
+-        }
++        if resource_missing(&mut res).await { return Ok(false); }
+         if is_webdav_success(res.status()) {
+             return Ok(true);
+         }
+-        Err(ReaderCoreError::Message(format!(
+-            "WebDAV PROPFIND 失败: HTTP {}",
+-            res.status().as_u16()
+-        )))
++        ensure_success(res.status(), "PROPFIND")?;
++        Ok(true)
+     }
+ 
+     async fn mkcol(&self, url: &Url) -> Result<(), ReaderCoreError> {
+@@ -220,18 +476,18 @@
+             .map_err(|err| ReaderCoreError::Message(format!("无效 WebDAV 方法: {err}")))?;
+         let res = self.request(mkcol, url.clone()).send().await?;
+         let status = res.status();
+-        if status.is_success() || status == StatusCode::METHOD_NOT_ALLOWED {
++        // Another device may have created the collection after our PROPFIND.
++        if matches!(status, StatusCode::FORBIDDEN | StatusCode::METHOD_NOT_ALLOWED | StatusCode::CONFLICT)
++            && matches!(self.propfind_exists(url).await, Ok(true))
++        {
+             return Ok(());
+         }
+-        Err(ReaderCoreError::Message(format!(
+-            "WebDAV MKCOL 失败: HTTP {}",
+-            status.as_u16()
+-        )))
++        ensure_success(status, "MKCOL")
+     }
+ 
+     fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+         let req = self.client.request(method, url);
+-        if self.config.username.trim().is_empty() && self.password.is_empty() {
++        if self.config.username.is_empty() && self.password.is_empty() {
+             req
+         } else {
+             req.basic_auth(self.config.username.clone(), Some(self.password.clone()))
+@@ -292,6 +548,7 @@
+         let mut path = url
+             .path_segments_mut()
+             .map_err(|_| ReaderCoreError::Message("WebDAV URL 不能作为基础地址".to_string()))?;
++        path.pop_if_empty();
+         for segment in segments {
+             path.push(segment);
+         }
+@@ -347,13 +604,43 @@
+     status.is_success() || status.as_u16() == 207
+ }
+ 
+-fn ensure_success(status: StatusCode, operation: &str) -> Result<(), ReaderCoreError> {
++async fn resource_missing(response: &mut reqwest::Response) -> bool {
++    match response.status() {
++        StatusCode::NOT_FOUND => return true,
++        StatusCode::CONFLICT => (),
++        _ => return false,
++    }
++
++    // Nutstore reports a missing parent as a DAV exception on the first read.
++    // Read only a small error body and only recognize the explicit exception.
++    const MAX_DAV_ERROR: usize = 8 * 1024;
++    let mut body = Vec::new();
++    loop {
++        match response.chunk().await {
++            Ok(Some(chunk)) if chunk.len() <= MAX_DAV_ERROR - body.len() => body.extend_from_slice(&chunk),
++            Ok(None) => break,
++            _ => return false,
++        }
++    }
++    let Ok(xml) = std::str::from_utf8(&body) else { return false; };
++    let Ok(document) = sxd_document::parser::parse(xml) else { return false; };
++    document.as_document().root().children().iter()
++        .filter_map(|child| child.element())
++        .filter(|element| element.name().local_part() == "error")
++        .flat_map(|element| element.children())
++        .filter_map(|child| child.element())
++        .filter(|element| element.name().local_part() == "exception")
++        .any(|element| {
++            let children = element.children();
++            matches!(children.as_slice(), [child] if child.text()
++                .is_some_and(|text| text.text().trim() == "AncestorsNotFound"))
++        })
++}
++
++fn ensure_success(status: StatusCode, method: &'static str) -> Result<(), ReaderCoreError> {
+     if status.is_success() {
+         Ok(())
+     } else {
+-        Err(ReaderCoreError::Message(format!(
+-            "WebDAV {operation} 失败: HTTP {}",
+-            status.as_u16()
+-        )))
++        Err(anyhow::Error::new(WebDavStatusError { method, status }).into())
+     }
+ }

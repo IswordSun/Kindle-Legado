@@ -1,0 +1,43 @@
+--- a/source/html/html-parse.c
++++ b/source/html/html-parse.c
+@@ -270,6 +270,7 @@
+ 	fz_css_style_splay *styles;
+ 
+ 	int publisher_css;
++	int fixed_epub;
+ 
+ 	int depth;
+ 	int depth_warned;
+@@ -1319,15 +1320,22 @@
+ 	const char *w_att = fz_xml_att(node, "width");
+ 	const char *h_att = fz_xml_att(node, "height");
+ 
+-	if (w_att && (w = fz_atoi(w_att)) > 0)
++	if ((!g->fixed_epub || local_style.width.unit == N_AUTO) && w_att && (w = fz_atoi(w_att)) > 0)
+ 	{
+ 		local_style.width.value = w;
+ 		local_style.width.unit = strchr(w_att, '%') ? N_PERCENT : N_LENGTH;
+ 	}
+-	if (h_att && (h = fz_atoi(h_att)) > 0)
++	if ((!g->fixed_epub || local_style.height.unit == N_AUTO) && h_att && (h = fz_atoi(h_att)) > 0)
+ 	{
+ 		local_style.height.value = h;
+ 		local_style.height.unit = strchr(h_att, '%') ? N_PERCENT : N_LENGTH;
++	}
++
++	/* A fixed-layout viewport and its intrinsic images share CSS pixel units. */
++	if (g->fixed_epub && img && local_style.width.unit == N_AUTO && local_style.height.unit == N_AUTO)
++	{
++		local_style.width.value = img->w;
++		local_style.width.unit = N_LENGTH;
+ 	}
+ 
+ 	if (display == DIS_INLINE || display == DIS_INLINE_BLOCK)
+@@ -2144,6 +2152,7 @@
+ 	g.href = NULL;
+ 	g.styles = NULL;
+ 	g.publisher_css = publisher_css;
++	g.fixed_epub = flavor == FZ_HTML_FLAVOR_FIXED_EPUB;
+ 	g.depth = 0;
+ 
+ 	if (metadata)

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>开源阅读</title>
+<script src="file:///mnt/us/mesquito/polyfill.min.js"></script>
+<script src="file:///mnt/us/mesquito/sdk.js"></script>
+<body>
+<p id="status">正在启动开源阅读</p>
+<script>
+  try {
+    var bridge = window.kindle || top.kindle;
+    var desktop = window.mesquito && window.mesquito.desktopUrl;
+    top.location.replace(desktop || 'file:///mnt/us/mesquito/index.html');
+    bridge.appmgr.start('app://tech.hackerdude.shell_integration.launcher/mnt/us/apps/tech.isword.legado/start-store.sh');
+  } catch (error) {
+    document.getElementById('status').textContent = '无法启动开源阅读，请使用书库入口。';
+  }
+</script>
+</body>
+</html>

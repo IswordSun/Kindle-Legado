@@ -1,0 +1,221 @@
+--- a/crates/reader-core/Cargo.toml
++++ b/crates/reader-core/Cargo.toml
+@@ -11,10 +11,14 @@
+ cbc.workspace = true
+ chrono.workspace = true
+ encoding_rs.workspace = true
++fancy-regex = "=0.21.0"
++flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ futures.workspace = true
+ hex.workspace = true
+ http.workspace = true
+ jsonpath_lib.workspace = true
++libc = "0.2"
+ md-5.workspace = true
+ once_cell.workspace = true
++quick-xml = "=0.39.4"
+ regex.workspace = true
+@@ -33,6 +37,7 @@
+ url.workspace = true
+ urlencoding.workspace = true
+ uuid.workspace = true
++zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+ 
+ [dev-dependencies]
+ axum = { version = "0.7", features = ["macros", "json"] }
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -632,9 +632,9 @@
+ 
+ [[package]]
+ name = "cfg_aliases"
+-version = "0.2.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+ 
+ [[package]]
+ name = "chrono"
+@@ -732,6 +732,15 @@
+  "getrandom 0.2.17",
+  "once_cell",
+  "tiny-keccak",
++]
++
++[[package]]
++name = "constant_time_eq"
++version = "0.6.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
++dependencies = [
++ "rustversion",
+ ]
+ 
+ [[package]]
+@@ -1347,6 +1356,17 @@
+ ]
+
+ [[package]]
++name = "fancy-regex"
++version = "0.21.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
++dependencies = [
++ "bit-set",
++ "regex-automata",
++ "regex-syntax",
++]
++
++[[package]]
+ name = "fastrand"
+ version = "2.4.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1735,10 +1755,12 @@
+ checksum = "0de51e6874e94e7bf76d726fc5d13ba782deca734ff60d5bb2fb2607c7406555"
+ dependencies = [
+  "cfg-if",
++ "js-sys",
+  "libc",
+  "r-efi 6.0.0",
+  "wasip2",
+  "wasip3",
++ "wasm-bindgen",
+ ]
+ 
+ [[package]]
+@@ -2841,6 +2863,18 @@
+ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+ 
+ [[package]]
++name = "nix"
++version = "0.32.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
++dependencies = [
++ "bitflags 2.11.1",
++ "cfg-if",
++ "cfg_aliases",
++ "libc",
++]
++
++[[package]]
+ name = "nom"
+ version = "7.1.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -3791,10 +3825,14 @@
+  "cbc",
+  "chrono",
+  "encoding_rs",
++ "fancy-regex",
++ "flate2",
+  "futures",
+  "hex",
+  "http",
+  "jsonpath_lib",
++ "libc",
+  "md-5",
+  "once_cell",
++ "quick-xml",
+  "rand 0.8.6",
+@@ -3814,6 +3852,7 @@
+  "url",
+  "urlencoding",
+  "uuid",
++ "zip",
+ ]
+ 
+ [[package]]
+@@ -3879,9 +3918,9 @@
+
+ [[package]]
+ name = "regex-automata"
+-version = "0.4.14"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6e1dd4122fc1595e8162618945476892eefca7b88c52820e74af6262213cae8f"
++version = "0.4.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+ dependencies = [
+  "aho-corasick",
+  "memchr",
+@@ -3890,9 +3929,9 @@
+
+ [[package]]
+ name = "regex-syntax"
+-version = "0.8.10"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
++version = "0.8.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+ [[package]]
+ name = "relative-path"
+@@ -6027,6 +6066,12 @@
+ checksum = "a9b2228007eba4120145f785df0f6c92ea538f5a3635a612ecf4e334c8c1446d"
+ 
+ [[package]]
++name = "typed-path"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
++
++[[package]]
+ name = "typeid"
+ version = "1.0.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -7402,9 +7447,23 @@
+ 
+ [[package]]
+ name = "zeroize"
+-version = "1.8.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
++version = "1.9.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
++dependencies = [
++ "zeroize_derive",
++]
++
++[[package]]
++name = "zeroize_derive"
++version = "1.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.117",
++]
+ 
+ [[package]]
+ name = "zerotrie"
+@@ -7437,6 +7496,25 @@
+  "proc-macro2",
+  "quote",
+  "syn 2.0.117",
++]
++
++[[package]]
++name = "zip"
++version = "9.9.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
++dependencies = [
++ "constant_time_eq",
++ "crc32fast",
++ "flate2",
++ "getrandom 0.4.2",
++ "indexmap 2.14.0",
++ "libc",
++ "memchr",
++ "nix",
++ "typed-path",
++ "windows-sys 0.61.2",
++ "zeroize",
+ ]
+ 
+ [[package]]

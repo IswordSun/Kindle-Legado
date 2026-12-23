@@ -1,0 +1,12 @@
+{
+  "minVersion": 1,
+  "version": 1,
+  "waf": false,
+  "id": "tech.isword.legado",
+  "name": "开源阅读",
+  "author": "isword",
+  "description": "书源、书架与离线阅读",
+  "icon": "icon.png",
+  "entrypoint": "index.html",
+  "launchUri": "app://tech.hackerdude.shell_integration.launcher/mnt/us/apps/tech.isword.legado/start-store.sh"
+}

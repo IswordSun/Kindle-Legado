@@ -1,0 +1,30 @@
+[
+  {
+    "project": "koreader",
+    "commit": "9b10e0121f9011531ff095b31a1e55c79909c196",
+    "path": "frontend/device/kindle/device.lua",
+    "url": "https://raw.githubusercontent.com/koreader/koreader/9b10e0121f9011531ff095b31a1e55c79909c196/frontend/device/kindle/device.lua",
+    "sha256": "20b891f773f6caadda278822b88330d02e28a4a88115493fd589b02006b40a37"
+  },
+  {
+    "project": "koreader",
+    "commit": "9b10e0121f9011531ff095b31a1e55c79909c196",
+    "path": "platform/kindle/koreader.sh",
+    "url": "https://raw.githubusercontent.com/koreader/koreader/9b10e0121f9011531ff095b31a1e55c79909c196/platform/kindle/koreader.sh",
+    "sha256": "ed079eb4015acb1ac02ea06a2c21c969812fcf0ef2a2f1deb84d1cd62a64bdcf"
+  },
+  {
+    "project": "koreader-base",
+    "commit": "f2c50d3a82c83cbacb7b95a0683552333f00fc0c",
+    "path": "ffi/framebuffer_mxcfb.lua",
+    "url": "https://raw.githubusercontent.com/koreader/koreader-base/f2c50d3a82c83cbacb7b95a0683552333f00fc0c/ffi/framebuffer_mxcfb.lua",
+    "sha256": "d6a2a15202258a23563e9e64ac9332a5637381f07907827a25e48241881b3cd6"
+  },
+  {
+    "project": "koreader-base",
+    "commit": "f2c50d3a82c83cbacb7b95a0683552333f00fc0c",
+    "path": "ffi/mxcfb_kindle_h.lua",
+    "url": "https://raw.githubusercontent.com/koreader/koreader-base/f2c50d3a82c83cbacb7b95a0683552333f00fc0c/ffi/mxcfb_kindle_h.lua",
+    "sha256": "9a09782b09e00744c240b88302a959e15db32902be58a37f1b2ecaf3f52be164"
+  }
+]

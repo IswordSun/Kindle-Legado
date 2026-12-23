@@ -1,0 +1,742 @@
+--- a/tools/mobitool.c
++++ b/tools/mobitool.c
+@@ -15,1 +15,2 @@
+-#include <string.h>
++#define _GNU_SOURCE 1
++#include <string.h>
+@@ -29,2 +30,3 @@
+ # include "../src/miniz.c"
++# include "mobi_stream.h"
+ #endif
+@@ -517,3 +519,4 @@
+  */
+-static int create_epub(const MOBIRawml *rawml, const char *fullpath) {
++static int write_epub(const MOBIRawml *, const char *, KLStream *);
++static int create_epub(const MOBIRawml *rawml, const char *fullpath, KLStream *stream) {
+     if (rawml == NULL) {
+@@ -530,3 +533,17 @@
+     /* create zip (epub) archive */
++    /* A late link error or retry can happen after most members were written.
++       Publish only a successfully closed archive, on the same filesystem. */
++    char pending[FILENAME_MAX];
++    if (create_path(pending, sizeof(pending), fullpath, ".epub-XXXXXX") == ERROR) return ERROR;
++    int fd = mkstemp(pending);
++    if (fd < 0) return ERROR;
++    if (close(fd) || write_epub(rawml, pending, stream) != SUCCESS || rename(pending, zipfile)) {
++        unlink(pending);
++        return ERROR;
++    }
++    return SUCCESS;
++}
++
++static int write_epub(const MOBIRawml *rawml, const char *zipfile, KLStream *stream) {
+     mz_zip_archive zip;
+     memset(&zip, 0, sizeof(mz_zip_archive));
+@@ -557,3 +574,4 @@
+             snprintf(partname, sizeof(partname), "OEBPS/part%05zu.%s", curr->uid, file_meta.extension);
+-            mz_ret = mz_zip_writer_add_mem(&zip, partname, curr->data, curr->size, (mz_uint) MZ_DEFAULT_COMPRESSION);
++            mz_ret = stream ? kl_zip_part(&zip, partname, stream, curr, false) :
++                mz_zip_writer_add_mem(&zip, partname, curr->data, curr->size, (mz_uint) MZ_DEFAULT_COMPRESSION);
+             if (!mz_ret) {
+@@ -574,3 +592,4 @@
+             snprintf(partname, sizeof(partname), "OEBPS/flow%05zu.%s", curr->uid, file_meta.extension);
+-            mz_ret = mz_zip_writer_add_mem(&zip, partname, curr->data, curr->size, (mz_uint) MZ_DEFAULT_COMPRESSION);
++            mz_ret = stream && stream->flows ? kl_zip_part(&zip, partname, stream, curr, true) :
++                mz_zip_writer_add_mem(&zip, partname, curr->data, curr->size, (mz_uint) MZ_DEFAULT_COMPRESSION);
+             if (!mz_ret) {
+@@ -802,12 +821,14 @@
+         mobi_free(m);
+-        return ERROR;
++        return mobi_ret;
+     }
+     
+-    if (create_epub_opt && mobi_is_replica(m)) {
+-        create_epub_opt = false;
+-        printf("\nWarning: Can't create EPUB format from Print Replica book (ignoring -e argument)\n\n");
++    if (create_epub_opt && (mobi_is_encrypted(m) || !mobi_is_mobipocket(m) ||
++                            mobi_is_replica(m) || mobi_is_dictionary(m))) {
++        fprintf(stderr, "Expected an unencrypted MOBI or AZW3 book\n");
++        mobi_free(m);
++        return MOBI_FILE_UNSUPPORTED;
+     }
+-    
++
+     if (!print_extended_meta_opt) {
+         print_summary(m);
+     }
+@@ -851,2 +872,40 @@
+         /* Parse rawml text and other data held in MOBIData structure into MOBIRawml structure */
++        /* Never send an extended input through the whole-book decoder. */
++        bool extended = create_epub_opt && (m->rec->mapping_size > 65u * 1024 * 1024 ||
++                                          (m->rh && m->rh->text_length > 64u * 1024 * 1024));
++        if (extended && (dump_parts_opt || !kl_streamable(m))) {
++            mobi_free_rawml(rawml);
++            mobi_free(m);
++            return MOBI_FILE_UNSUPPORTED;
++        }
++        if (create_epub_opt && !dump_parts_opt && kl_streamable(m)) {
++            KLStream stream = { .book = m, .raw = rawml };
++            mobi_ret = kl_prepare_markup(&stream, fullpath);
++            if (mobi_ret == MOBI_SUCCESS && create_epub(rawml, fullpath, &stream) != SUCCESS) {
++                /* A late KF7 link can point back into already compressed data.
++                   Only restart after a complete, successful offset scan. */
++                if (stream.replay && !stream.error) {
++                    stream.replay = false;
++                    stream.scanned = true;
++                    stream.written = stream.crc = stream.next = 0;
++                    array_sort(stream.targets, true);
++                    if (create_epub(rawml, fullpath, &stream) != SUCCESS)
++                        mobi_ret = stream.error ? stream.error : MOBI_WRITE_FAILED;
++                } else {
++                    mobi_ret = stream.error ? stream.error : MOBI_WRITE_FAILED;
++                }
++            }
++            if (kl_stream_close(&stream)) { stream.needs_offsets = false; mobi_ret = MOBI_WRITE_FAILED; }
++            mobi_free_rawml(rawml);
++            if (!stream.needs_offsets || extended) {
++                mobi_free(m);
++                return mobi_ret;
++            }
++            /* Unusual layouts and oversized tags need random access. */
++            rawml = mobi_init_rawml(m);
++            if (!rawml) {
++                mobi_free(m);
++                return MOBI_MALLOC_FAILED;
++            }
++        }
+         mobi_ret = mobi_parse_rawml(rawml, m);
+@@ -856,3 +915,3 @@
+             mobi_free_rawml(rawml);
+-            return ERROR;
++            return mobi_ret;
+         }
+@@ -862,5 +921,6 @@
+             /* Create epub file */
+-            ret = create_epub(rawml, fullpath);
++            ret = create_epub(rawml, fullpath, NULL);
+             if (ret != SUCCESS) {
+                 printf("Creating EPUB failed\n");
++                ret = MOBI_WRITE_FAILED;
+             }
+@@ -1017,3 +1077,2 @@
+             case 'v':
+-                printf("mobitool build: " __DATE__ " " __TIME__ " (" COMPILER ")\n");
+                 printf("libmobi: %s\n", mobi_version());
+--- a/src/opf.c
++++ b/src/opf.c
+@@ -1043,6 +1043,9 @@
+             case EXTH_ORIENTATIONLOCK:
+                 mobi_opf_copy_meta(m, curr, metadata->meta, "orientation-lock");
+                 break;
++            case EXTH_PAGEDIR:
++                mobi_opf_copy_meta(m, curr, metadata->meta, "page-progression-direction");
++                break;
+             case EXTH_ORIGRESOLUTION:
+                 mobi_opf_copy_meta(m, curr, metadata->meta, "original-resolution");
+                 break;
+--- a/src/mobi.h
++++ b/src/mobi.h
+@@ -257,2 +257,5 @@
+         struct MOBIPdbRecord *next; /**< Pointer to the next record or NULL */
++        /* The head owns this mapping in the read-only EPUB converter. */
++        void *mapping;
++        size_t mapping_size;
+     } MOBIPdbRecord;
+@@ -475,2 +478,4 @@
+         MOBIPart *resources; /**< Linked list of reconstructed resources files or NULL if not present */
++        /* Optional resolver for original disk-backed KF8 offsets. */
++        void *part_context;
+     } MOBIRawml;
+--- a/src/read.c
++++ b/src/read.c
+@@ -13,2 +13,4 @@
+ #include <stdio.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
+ #include <stdlib.h>
+@@ -137,2 +139,25 @@
+     MOBIPdbRecord *curr = m->rec;
++    /* The converter never edits the database. Share the file's page cache
++       rather than keeping a heap copy of every record alongside the text. */
++    struct stat st;
++    if (curr && !fstat(fileno(file), &st) && S_ISREG(st.st_mode) &&
++        st.st_size > 8 * 1024 * 1024) {
++        if (st.st_size > 512 * 1024 * 1024) return MOBI_DATA_CORRUPT;
++        const size_t size = (size_t)st.st_size;
++        void *base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fileno(file), 0);
++        if (base != MAP_FAILED) {
++            curr->mapping = base;
++            curr->mapping_size = size;
++            for (; curr; curr = curr->next) {
++                const size_t end = curr->next ? curr->next->offset : size;
++                if (end > size || curr->offset > end || curr->offset >= size)
++                    return MOBI_DATA_CORRUPT;
++                curr->size = end - curr->offset;
++                curr->data = (unsigned char *)base + curr->offset;
++            }
++            return MOBI_SUCCESS;
++        }
++        /* Avoid falling back to one allocation per record on small devices. */
++        if (size > 32 * 1024 * 1024) return MOBI_MALLOC_FAILED;
++    }
+     while (curr != NULL) {
+@@ -798,3 +823,3 @@
+     }
+-    if ((buf->maxlen - buf->offset) < section_count * 8) {
++    if (section_count > (buf->maxlen - buf->offset) / 8) {
+         debug_print("%s", "Record FDST too short\n");
+@@ -831,2 +856,9 @@
+         rawml->fdst->fdst_section_ends[i] = mobi_buffer_get32(buf);
++        const size_t start = rawml->fdst->fdst_section_starts[i];
++        const size_t end = rawml->fdst->fdst_section_ends[i];
++        if (start < (i ? rawml->fdst->fdst_section_ends[i-1] : 0) ||
++            end <= start || end > m->rh->text_length) {
++            mobi_buffer_free_null(buf);
++            return MOBI_DATA_CORRUPT;
++        }
+         debug_print("FDST[%zu]:\t%i\t%i\n", i, rawml->fdst->fdst_section_starts[i], rawml->fdst->fdst_section_ends[i]);
+--- a/src/memory.c
++++ b/src/memory.c
+@@ -12,2 +12,3 @@
+ #include <stdlib.h>
++#include <sys/mman.h>
+ #include "memory.h"
+@@ -126,2 +127,4 @@
+     curr = m->rec;
++    const size_t mapped = curr ? curr->mapping_size : 0;
++    if (mapped) munmap(curr->mapping, mapped);
+     while (curr != NULL) {
+@@ -129,3 +132,3 @@
+         curr = curr->next;
+-        free(tmp->data);
++        if (!mapped) free(tmp->data);
+         free(tmp);
+@@ -242,2 +245,3 @@
+     rawml->version = mobi_get_fileversion(m);
++    rawml->part_context = NULL;
+     rawml->fdst = NULL;
+--- a/src/util.c
++++ b/src/util.c
+@@ -17,2 +17,3 @@
+ #include <stdlib.h>
++#include <sys/mman.h>
+ #include <string.h>
+@@ -1788,1 +1789,12 @@
++/* A PW6 emulator occasionally left a block unwritten on copy. Retry
++   just those bytes once with scalar stores while the source is available.
++   Never substitute guessed text for a failed read-back. */
++bool kl_copy_text(void *dest, const unsigned char *src, size_t size) {
++    memcpy(dest, src, size);
++    if (memcmp(dest, src, size) == 0) return true;
++    volatile unsigned char *retry = dest;
++    for (size_t i = 0; i < size; i++) retry[i] = src[i];
++    return memcmp(dest, src, size) == 0;
++}
++
+ /**
+@@ -1799,3 +1811,4 @@
+  */
+-static MOBI_RET mobi_decompress_content(const MOBIData *m, char *text, FILE *file, size_t *len) {
++MOBI_RET mobi_decompress_content(const MOBIData *m, char *text, FILE *file, size_t *len,
++                                 MOBI_RET (*sink)(void *, const unsigned char *, size_t), void *ctx) {
+     int dump = false;
+@@ -1843,2 +1856,7 @@
+     size_t text_length = 0;
++    size_t released = 0;
++    /* Uncompressed records already hold the final bytes. Only old MOBI
++       versions need a mutable buffer to strip embedded nulls. */
++    const bool borrow_record = compression_type == MOBI_COMPRESSION_NONE &&
++        !mobi_is_encrypted(m) && !(mobi_exists_mobiheader(m) && mobi_get_fileversion(m) <= 3);
+     while (text_rec_count-- && curr) {
+@@ -1853,4 +1871,4 @@
+         size_t decompressed_size = mobi_get_textrecord_maxsize(m);
+-        unsigned char *decompressed = malloc(decompressed_size);
+-        if (decompressed == NULL) {
++        unsigned char *decompressed = borrow_record ? NULL : malloc(decompressed_size);
++        if (!borrow_record && !decompressed) {
+             mobi_free_huffcdic(huffcdic);
+@@ -1929,3 +1947,3 @@
+                 }
+-                memcpy(decompressed, curr->data, record_size);
++                if (!borrow_record) memcpy(decompressed, curr->data, record_size);
+                 decompressed_size = record_size;
+@@ -1959,7 +1977,14 @@
+         }
+-        curr = curr->next;
+-        if (dump) {
+-            fwrite(decompressed, 1, decompressed_size, file);
++        const unsigned char *bytes = borrow_record ? curr->data : decompressed;
++        if (sink) {
++            MOBI_RET result = sink(ctx, bytes, decompressed_size);
++            if (result != MOBI_SUCCESS) {
++                mobi_free_huffcdic(huffcdic);
++                free(decompressed);
++                return result;
++            }
++        } else if (dump) {
++            fwrite(bytes, 1, decompressed_size, file);
+         } else {
+-            if (text_length + decompressed_size > *len) {
++            if (decompressed_size > *len - text_length) {
+                 debug_print("%s", "Text buffer too small\n");
+@@ -1970,3 +1995,7 @@
+             }
+-            memcpy(text + text_length, decompressed, decompressed_size);
++            if (!kl_copy_text(text + text_length, bytes, decompressed_size)) {
++                mobi_free_huffcdic(huffcdic);
++                free(decompressed);
++                return MOBI_DATA_CORRUPT;
++            }
+             text_length += decompressed_size;
+@@ -1975,2 +2004,14 @@
+         free(decompressed);
++        /* Only the unencrypted, read-only converter uses this mapping.
++           Drop whole MiB of consumed input as the output buffer grows.
++           Later index lookups can still fault the records back in. */
++        if (m->rec->mapping_size) {
++            const size_t chunk = 1024 * 1024;
++            const size_t end = (curr->offset + curr->size) / chunk * chunk;
++            if (end > released) {
++                madvise((char *)m->rec->mapping + released, end - released, MADV_DONTNEED);
++                released = end;
++            }
++        }
++        curr = curr->next;
+     }
+@@ -2002,3 +2043,3 @@
+     text[0] = '\0';
+-    return mobi_decompress_content(m, text, NULL, len);
++    return mobi_decompress_content(m, text, NULL, len, NULL, NULL);
+ }
+@@ -2020,3 +2061,3 @@
+     }
+-    return mobi_decompress_content(m, NULL, file, NULL);
++    return mobi_decompress_content(m, NULL, file, NULL, NULL, NULL);
+ }
+@@ -2198,3 +2239,3 @@
+     }
+-    if (part_number > 9999) {
++    if (part_number >= (1u << 20)) {
+         debug_print("Corrupt part number: %zu\n", part_number);
+@@ -2203,3 +2244,7 @@
+     char target[30];
+-    snprintf(target, 30, "\"kindle:flow:%04zu?mime=", part_number);
++    /* Match the four base-32 digits decoded by mobi_get_flow_by_fid. */
++    static const char digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
++    snprintf(target, sizeof(target), "\"kindle:flow:%c%c%c%c?mime=",
++             digits[part_number >> 15], digits[(part_number >> 10) & 31],
++             digits[(part_number >> 5) & 31], digits[part_number & 31]);
+     unsigned char *data_start = rawml->flow->data;
+--- a/src/parse_rawml.c
++++ b/src/parse_rawml.c
+@@ -132 +132 @@
+-MOBI_RET mobi_find_attrvalue(MOBIResult *result, const unsigned char *data_start, const unsigned char *data_end, const MOBIFiletype type, const char *needle) {
++static MOBI_RET kl_find_attrvalue(MOBIResult *result, const unsigned char *data_start, const unsigned char *data_end, const MOBIFiletype type, const char *needle, bool inside) {
+@@ -148 +148 @@
+-    if (data_start + needle_length > data_end) {
++    if (data_start > data_end || (size_t)(data_end - data_start) < needle_length) {
+@@ -161 +161 @@
+-    unsigned char last_border = tag_close;
++    unsigned char last_border = inside ? tag_open : tag_close;
+@@ -166 +166 @@
+-        if (data + needle_length <= data_end && memcmp(data, needle, needle_length) == 0) {
++        if ((size_t)(data_end - data) >= needle_length && memcmp(data, needle, needle_length) == 0) {
+@@ -174 +174,2 @@
+-            while (data >= data_start && !isspace(*data) && *data != tag_open && *data != '=' && *data != '(') {
++            unsigned char *match = data;
++            while (data > data_start && match - data < MOBI_ATTRVALUE_MAXSIZE && !isspace(*data) && *data != tag_open && *data != '=' && *data != '(') {
+@@ -176,0 +178,5 @@
++            if (match - data >= MOBI_ATTRVALUE_MAXSIZE ||
++                (!isspace(*data) && *data != tag_open && *data != '=' && *data != '(')) {
++                data = match + needle_length;
++                continue;
++            }
+@@ -195,0 +202,4 @@
++
++MOBI_RET mobi_find_attrvalue(MOBIResult *result, const unsigned char *data_start, const unsigned char *data_end, const MOBIFiletype type, const char *needle) {
++    return kl_find_attrvalue(result, data_start, data_end, type, needle, false);
++}
+@@ -435,0 +446,2 @@
++    if (*offset < skel_position || pos_off > SIZE_MAX - (*offset - skel_position))
++        return MOBI_DATA_CORRUPT;
+@@ -519,0 +532 @@
++MOBI_RET kl_resolve_position(void *, size_t, size_t, char *, MOBIAttrType *);
+@@ -525,0 +539,2 @@
++    if (rawml->part_context)
++        return kl_resolve_position(rawml->part_context, *file_number, offset, aid, NULL);
+@@ -553,0 +569,2 @@
++    if (rawml->part_context)
++        return kl_resolve_position(rawml->part_context, *file_number, offset, id, pref_attr);
+@@ -575,2 +592,4 @@
+-        /* search all records */
+-        first_res_seqnumber = 0;
++        /* A text-only book often has no image index. Don't fault the
++           entire novel back in to look for image signatures in its text.
++           Hybrid books can share resources with the earlier rendition. */
++        first_res_seqnumber = m->rh && !mobi_is_hybrid(m) ? 1u + m->rh->text_record_count : 0;
+@@ -783,0 +803,2 @@
++bool kl_copy_text(void *, const unsigned char *, size_t);
++MOBI_RET kl_join_skeletons(MOBIRawml *, MOBIBuffer *, MOBIPart *, size_t, size_t, size_t *, size_t);
+@@ -785 +805,0 @@
+-    MOBI_RET ret;
+@@ -805,7 +825,5 @@
+-        unsigned char *data = malloc(buf->maxlen);
+-        if (data == NULL) {
+-            debug_print("%s", "Memory allocation failed\n");
+-            mobi_buffer_free_null(buf);
+-            return MOBI_MALLOC_FAILED;
+-        }
+-        memcpy(data, buf->data, buf->maxlen);
++        /* In EPUB output the first (raw HTML) flow is never emitted.
++           Transfer ownership instead of duplicating the entire novel. */
++        unsigned char *data = rawml->flow->data;
++        rawml->flow->data = NULL;
++        rawml->flow->size = 0;
+@@ -825,6 +843,13 @@
+-    /* parse skeleton data */
+-    size_t i = 0;
+-    size_t j = 0;
+-    size_t curr_position = 0;
+-    size_t total_fragments_count = rawml->frag->total_entries_count;
+-    while (i < rawml->skel->entries_count) {
++    size_t fragment = 0;
++    return kl_join_skeletons(rawml, buf, curr, 0, rawml->skel->entries_count, &fragment, 0);
++}
++
++/* The buffer may hold the entire primary flow or one contiguous SKEL
++   range. Fragment labels always use the original absolute coordinates. */
++MOBI_RET kl_join_skeletons(MOBIRawml *rawml, MOBIBuffer *buf, MOBIPart *curr,
++                           size_t start, size_t stop, size_t *fragment, size_t base) {
++    MOBI_RET ret;
++    size_t i = start;
++    size_t j = *fragment;
++    size_t total_fragments_count = rawml->frag->entries_count - j;
++    while (i < stop) {
+@@ -852 +877,2 @@
+-        if (ret != MOBI_SUCCESS || skel_position + skel_length > buf->maxlen) {
++        if (ret != MOBI_SUCCESS || skel_position < base || skel_position - base > buf->maxlen ||
++            skel_length > buf->maxlen - (skel_position - base)) {
+@@ -857 +883,3 @@
+-        mobi_buffer_setpos(buf, skel_position);
++        /* Absolute fragment labels include any padding before this SKEL. */
++        const size_t curr_position = skel_position;
++        mobi_buffer_setpos(buf, skel_position - base);
+@@ -865,0 +894,4 @@
++        if (!first_fragment) {
++            mobi_buffer_free_null(buf);
++            return MOBI_MALLOC_FAILED;
++        }
+@@ -934,3 +966,3 @@
+-                /* FIXME: shouldn't the fragment be ignored? */
+-                /* For now insert it at the end. */
+-                insert_position = skel_length;
++                mobi_buffer_free_null(buf);
++                mobi_list_del_all(first_fragment);
++                return MOBI_DATA_CORRUPT;
+@@ -939 +971,2 @@
+-            frag_buffer = mobi_buffer_getpointer(buf, frag_length);
++            frag_buffer = frag_length <= buf->maxlen - buf->offset ?
++                mobi_buffer_getpointer(buf, frag_length) : NULL;
+@@ -946,0 +980,4 @@
++            /* The next insertion may precede the previous fragment.
++               Keep the forward cursor for ordinary ordered books. */
++            if (insert_position < current_fragment->raw_offset)
++                current_fragment = first_fragment;
+@@ -950,2 +987 @@
+-            } else if (ret != MOBI_DATA_CORRUPT) {
+-                /* give up; on data corrupt try to skip broken entry */
++            } else {
+@@ -966 +1002 @@
+-        char *p = skel_text;
++        size_t copied = 0;
+@@ -968,6 +1004,6 @@
+-            if (first_fragment->fragment) {
+-                memcpy(p, first_fragment->fragment, first_fragment->size);
+-                p += first_fragment->size;
+-            } else {
+-                debug_print("Skipping broken fragment in part %zu\n", i);
+-            }
++            if (!first_fragment->fragment || first_fragment->size > skel_length - copied ||
++                !kl_copy_text(skel_text + copied, first_fragment->fragment, first_fragment->size)) {
++                mobi_list_del_all(first_fragment);
++                break;
++            }
++            copied += first_fragment->size;
+@@ -976 +1012,6 @@
+-        if (i > 0) {
++        if (copied != skel_length) {
++            free(skel_text);
++            mobi_buffer_free_null(buf);
++            return MOBI_DATA_CORRUPT;
++        }
++        if (i > start) {
+@@ -991 +1031,0 @@
+-        curr_position += skel_length;
+@@ -993,0 +1034 @@
++    *fragment = j;
+@@ -1207,0 +1249,44 @@
++/* Rewrite ordered slices in place. Shift the old text right only by the
++   largest prefix growth so no write can clobber the next unread slice. */
++static MOBI_RET join_links(MOBIPart *part, MOBIFragment *first, size_t length) {
++    size_t used = 0, shift = 0, previous = 0;
++    for (MOBIFragment *f = first; f; f = f->next) {
++        if (!f->fragment || f->size > length - used) goto invalid;
++        if (!f->is_malloc) {
++            /* Borrowed fragments are slices of the current part. Record
++               their positions before realloc can move the buffer. */
++            const size_t at = (size_t)(f->fragment - part->data);
++            if (at < previous || at > part->size || f->size > part->size - at) goto invalid;
++            if (used > at && used - at > shift) shift = used - at;
++            f->raw_offset = at;
++            previous = at + f->size;
++        }
++        used += f->size;
++    }
++    if (used != length || shift > SIZE_MAX - part->size) goto invalid;
++    size_t capacity = part->size + shift;
++    if (capacity < length) capacity = length;
++    if (capacity > part->size) {
++        unsigned char *data = realloc(part->data, capacity);
++        if (!data) {
++            mobi_list_del_all(first);
++            return MOBI_MALLOC_FAILED;
++        }
++        part->data = data;
++        if (shift) memmove(data + shift, data, part->size);
++    }
++    unsigned char *out = part->data;
++    while (first) {
++        const unsigned char *src = first->is_malloc ? first->fragment :
++            part->data + shift + first->raw_offset;
++        memmove(out, src, first->size);
++        out += first->size;
++        first = mobi_list_del(first);
++    }
++    part->size = length;
++    return MOBI_SUCCESS;
++invalid:
++    mobi_list_del_all(first);
++    return MOBI_DATA_CORRUPT;
++}
++
+@@ -1213,0 +1299 @@
++MOBI_RET kl_kf8_links(const MOBIRawml *rawml, bool include_flows, bool continued);
+@@ -1214,0 +1301,4 @@
++    return kl_kf8_links(rawml, true, false);
++}
++
++MOBI_RET kl_kf8_links(const MOBIRawml *rawml, bool include_flows, bool continued) {
+@@ -1229 +1319 @@
+-        rawml->flow->next /* css, skip first unparsed html part */
++        include_flows ? rawml->flow->next : NULL /* CSS and SVG */
+@@ -1241 +1331,2 @@
+-            result.start = part->data;
++            const unsigned char *cursor = part->data;
++            bool inside = continued;
+@@ -1248 +1339 @@
+-                mobi_search_links_kf8(&result, result.start, data_end, part->type);
++                kl_find_attrvalue(&result, cursor, data_end, part->type, "kindle:", inside);
+@@ -1251,0 +1343,3 @@
++                /* Resume before the closing delimiter, even in a multi-URL rule. */
++                cursor = result.end;
++                inside = true;
+@@ -1348,16 +1442,2 @@
+-                MOBIFragment *fragdata = partdata->list;
+-                unsigned char *new_data = malloc(partdata->size);
+-                if (new_data == NULL) {
+-                    mobi_list_del_all(fragdata);
+-                    debug_print("%s\n", "Memory allocation failed");
+-                    return MOBI_MALLOC_FAILED;
+-                }
+-                unsigned char *data_out = new_data;
+-                while (fragdata) {
+-                    memcpy(data_out, fragdata->fragment, fragdata->size);
+-                    data_out += fragdata->size;
+-                    fragdata = mobi_list_del(fragdata);
+-                }
+-                free(part->data);
+-                part->data = new_data;
+-                part->size = partdata->size;
++                MOBI_RET status = join_links(part, partdata->list, partdata->size);
++                if (status != MOBI_SUCCESS) return status;
+@@ -1672,0 +1753 @@
++MOBI_RET kl_kf7_window(const MOBIRawml *rawml, const MOBIArray *links, size_t *next, size_t base);
+@@ -1674 +1754,0 @@
+-    MOBIResult result;
+@@ -1692,0 +1773,12 @@
++    size_t next = 0;
++    ret = kl_kf7_window(rawml, links, &next, 0);
++    array_free(links);
++    return ret;
++}
++
++/* Targets and anchor IDs stay absolute. Only the insertion point is
++   relative to the current unmodified PalmDOC text window. */
++MOBI_RET kl_kf7_window(const MOBIRawml *rawml, const MOBIArray *links, size_t *next, size_t base) {
++    MOBIResult result;
++    MOBI_RET ret;
++    MOBIPart *part = rawml->markup;
+@@ -1746 +1837,0 @@
+-            array_free(links);
+@@ -1754 +1844,0 @@
+-            array_free(links);
+@@ -1766 +1855,0 @@
+-            array_free(links);
+@@ -1777 +1865,0 @@
+-            array_free(links);
+@@ -1785 +1872,0 @@
+-            array_free(links);
+@@ -1794 +1880,0 @@
+-            array_free(links);
+@@ -1802,3 +1888,4 @@
+-    size_t i = 0;
+-    while (i < links->size) {
+-        const uint32_t offset = links->data[i];
++    while (*next < links->size) {
++        const uint32_t offset = links->data[*next];
++        if (offset < base || offset - base >= part->size) break;
++        (*next)++;
+@@ -1810 +1897 @@
+-                               strlen(anchor), true, offset);
++                               strlen(anchor), true, offset - base);
+@@ -1816 +1902,0 @@
+-            array_free(links);
+@@ -1820,3 +1906 @@
+-        i++;
+-    }
+-    array_free(links);
++    }
+@@ -1834,16 +1918 @@
+-        unsigned char *new_data = malloc(new_size);
+-        if (new_data == NULL) {
+-            mobi_list_del_all(first);
+-            debug_print("%s\n", "Memory allocation failed");
+-            return MOBI_MALLOC_FAILED;
+-        }
+-        unsigned char *data_out = new_data;
+-        MOBIFragment *fragdata = first;
+-        while (fragdata) {
+-            memcpy(data_out, fragdata->fragment, fragdata->size);
+-            data_out += fragdata->size;
+-            fragdata = mobi_list_del(fragdata);
+-        }
+-        free(part->data);
+-        part->data = new_data;
+-        part->size = new_size;
++        return join_links(part, first, new_size);
+@@ -2007,15 +2076 @@
+-        unsigned char *new_data = malloc(part_size);
+-        if (new_data == NULL) {
+-            mobi_list_del_all(first);
+-            debug_print("%s\n", "Memory allocation failed");
+-            return MOBI_MALLOC_FAILED;
+-        }
+-        unsigned char *data_out = new_data;
+-        while (first) {
+-            memcpy(data_out, first->fragment, first->size);
+-            data_out += first->size;
+-            first = mobi_list_del(first);
+-        }
+-        free(part->data);
+-        part->data = new_data;
+-        part->size = part_size;
++        return join_links(part, first, part_size);
+@@ -2035,0 +2091,3 @@
++
++MOBI_RET kl_parse_indices(MOBIRawml *, const MOBIData *, bool, bool);
++static MOBI_RET kl_finish_rawml(MOBIRawml *, const MOBIData *, bool);
+@@ -2089,4 +2147,13 @@
+-    ret = mobi_reconstruct_flow(rawml, text, length);
+-    free(text);
+-    if (ret != MOBI_SUCCESS) {
+-        return ret;
++    if (!rawml->fdst && length >= 4 && memcmp(text, REPLICA_MAGIC, 4) != 0) {
++        rawml->flow = calloc(1, sizeof(MOBIPart));
++        if (!rawml->flow) {
++            free(text);
++            return MOBI_MALLOC_FAILED;
++        }
++        rawml->flow->data = (unsigned char *)text;
++        rawml->flow->size = length;
++        rawml->flow->type = T_HTML;
++    } else {
++        ret = mobi_reconstruct_flow(rawml, text, length);
++        free(text);
++        if (ret != MOBI_SUCCESS) return ret;
+@@ -2097,0 +2165,7 @@
++    ret = kl_parse_indices(rawml, m, parse_toc, parse_dict);
++    if (ret != MOBI_SUCCESS) return ret;
++    return kl_finish_rawml(rawml, m, reconstruct);
++}
++
++MOBI_RET kl_parse_indices(MOBIRawml *rawml, const MOBIData *m, bool parse_toc, bool parse_dict) {
++    MOBI_RET ret;
+@@ -2103,0 +2178 @@
++        if (!skel_meta) return MOBI_MALLOC_FAILED;
+@@ -2113,0 +2189 @@
++        if (!frag_meta) return MOBI_MALLOC_FAILED;
+@@ -2125,0 +2202 @@
++            if (!guide_meta) return MOBI_MALLOC_FAILED;
+@@ -2136,0 +2214 @@
++            if (!ncx_meta) return MOBI_MALLOC_FAILED;
+@@ -2148,0 +2227 @@
++        if (!orth_meta) return MOBI_MALLOC_FAILED;
+@@ -2157,0 +2237 @@
++            if (!infl_meta) return MOBI_MALLOC_FAILED;
+@@ -2166,0 +2247,5 @@
++    return MOBI_SUCCESS;
++}
++
++static MOBI_RET kl_finish_rawml(MOBIRawml *rawml, const MOBIData *m, bool reconstruct) {
++    MOBI_RET ret;
+--- a/src/structure.c
++++ b/src/structure.c
+@@ -499,2 +499,3 @@
+-            *fragment = curr;
+-            return MOBI_SUCCESS;
++            /* The inserted data now occupies curr. Advance the offsets of
++               the displaced fragment and its successors below. */
++            new = curr;
+--- a/src/miniz.c
++++ b/src/miniz.c
+@@ -4571,1 +4571,4 @@
+-    mz_bool mz_zip_writer_add_mem_ex(mz_zip_archive *pZip, const char *pArchive_name, const void *pBuf, size_t buf_size, const void *pComment, mz_uint16 comment_size, mz_uint level_and_flags, mz_uint64 uncomp_size, mz_uint32 uncomp_crc32) {
++    /* The converter feeds one deflate stream from decoded Palm records.
++       Keep the same ZIP header, offsets, CRC and error handling as add_mem. */
++    typedef mz_bool (*mz_feed_fn)(void *, tdefl_compressor *, mz_uint64 *, mz_uint32 *);
++    static mz_bool mz_zip_writer_add_entry(mz_zip_archive *pZip, const char *pArchive_name, const void *pBuf, size_t buf_size, const void *pComment, mz_uint16 comment_size, mz_uint level_and_flags, mz_uint64 uncomp_size, mz_uint32 uncomp_crc32, mz_feed_fn feed, void *context) {
+@@ -4629,3 +4632,3 @@
+         }
+-        if ((!store_data_uncompressed) && (buf_size)) {
++        if ((!store_data_uncompressed) && (buf_size || feed)) {
+             if (NULL == (pComp = (tdefl_compressor *)pZip->m_pAlloc(pZip->m_pAlloc_opaque, 1, sizeof(tdefl_compressor)))) {
+@@ -4649,3 +4652,3 @@
+         cur_archive_file_ofs += archive_name_size;
+-        if (!(level_and_flags & MZ_ZIP_FLAG_COMPRESSED_DATA)) {
++        if (!feed && !(level_and_flags & MZ_ZIP_FLAG_COMPRESSED_DATA)) {
+             uncomp_crc32 = (mz_uint32)mz_crc32(MZ_CRC32_INIT, (const mz_uint8 *)pBuf, buf_size);
+@@ -4667,3 +4670,3 @@
+             }
+-        } else if (buf_size) {
++        } else if (buf_size || feed) {
+             mz_zip_writer_add_state state;
+@@ -4673,2 +4676,3 @@
+             if ((tdefl_init(pComp, mz_zip_writer_add_put_buf_callback, &state, tdefl_create_comp_flags_from_zip_params(level, -15, MZ_DEFAULT_STRATEGY)) != TDEFL_STATUS_OKAY) ||
++                (feed && !feed(context, pComp, &uncomp_size, &uncomp_crc32)) ||
+                 (tdefl_compress_buffer(pComp, pBuf, buf_size, TDEFL_FINISH) != TDEFL_STATUS_DONE)) {
+@@ -4702,1 +4706,10 @@
++    mz_bool mz_zip_writer_add_mem_ex(mz_zip_archive *pZip, const char *pArchive_name, const void *pBuf, size_t buf_size, const void *pComment, mz_uint16 comment_size, mz_uint level_and_flags, mz_uint64 uncomp_size, mz_uint32 uncomp_crc32) {
++        return mz_zip_writer_add_entry(pZip, pArchive_name, pBuf, buf_size, pComment, comment_size,
++                                   level_and_flags, uncomp_size, uncomp_crc32, NULL, NULL);
++    }
++
++    mz_bool kl_zip_stream(mz_zip_archive *zip, const char *name, mz_feed_fn feed, void *context) {
++        return mz_zip_writer_add_entry(zip, name, "", 0, NULL, 0, MZ_DEFAULT_LEVEL, 0, 0, feed, context);
++    }
++
+ #ifndef MINIZ_NO_STDIO
+@@ -5035,3 +5048,3 @@
+         if (pState->m_pFile) {
+-            MZ_FCLOSE(pState->m_pFile);
++            if (MZ_FCLOSE(pState->m_pFile) != 0) status = MZ_FALSE;
+             pState->m_pFile = NULL;
