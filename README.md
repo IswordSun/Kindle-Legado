@@ -10,6 +10,8 @@ Kindle-Legado 不内置或提供书源。自行导入 Legado 3.0 书源后，可
 
 [安装与更新](release/INSTALL.md) · [在线升级](release/ONLINE-UPDATE.md) · [支持的格式](release/INSTALL.md#本地书格式与大小) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [评论解析规则](docs/评论解析规则.md) · [源码构建](release/SOURCE.md)
 
+[0.7.2 更新说明](release/CHANGELOG-0.7.2.md) · 0.7.1 及更早版本需先[手动升级](release/INSTALL.md#升级与回退)一次，之后可用「设置 → 在线升级」。
+
 ## 界面预览
 
 《红楼梦》正文截自 Kindle Voyage 真机，其余截图来自 Paperwhite 2 和 3 固件模拟器，使用示例书籍和测试数据。点击图片可查看原图。

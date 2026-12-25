@@ -1,6 +1,6 @@
-# Kindle-Legado 0.7.1 安装说明
+# Kindle-Legado 0.7.2 安装说明
 
-已安装旧版的用户请先看[升级与回退](#升级与回退)，备份阅读数据后再替换程序和启动入口。
+**0.7.1 及更早版本需要手动升级一次。** 请先看[升级与回退](#升级与回退)，备份阅读数据后再替换程序和启动入口。安装 0.7.2 后，可从「设置 → 在线升级」获取后续正式版。
 
 Kindle 需已越狱，并已安装 KUAL 或 SH_Integration／Scriptlets 文档启动器。先退出正在运行的阅读应用，回到 Kindle 原厂界面，再连接 USB。包内包含 soft-float 和 hard-float 两套 ARM32 程序，启动器会根据设备选择。直接使用安装 ZIP，源码 ZIP 用于自行构建。
 
@@ -8,7 +8,7 @@ Kindle XMigu（KFBJWI）已移出适配范围。Touch 2011 的 5.3.7.3，以及 
 
 ## 首次安装
 
-1. 在电脑上解压 `kindle-legado-0.7.1-install.zip`。可用同目录的 `.zip.sha256` 校验压缩包。
+1. 在电脑上解压 `kindle-legado-0.7.2-install.zip`。可用同目录的 `.zip.sha256` 校验压缩包。
 2. 把 `kindle-legado` 文件夹放到 Kindle USB 根目录，确认能看到 `kindle-legado/start.sh`。把包内的 `fonts/` 合并到同一个 USB 根目录，遇到同名文件时保留 Kindle 上已有的字体。使用 KUAL 时，把压缩包里的 `extensions/kindle-legado` 放进 USB 根目录的 `extensions`。使用文档入口时，把压缩包 `documents/` 里的 `开源阅读.sh` 和 `开源阅读恢复.sh` 复制到 Kindle 的 `documents/`。两个入口可以同时安装。
 3. 安全弹出 Kindle，从系统书库打开「开源阅读」，或在 KUAL 里点「Kindle-Legado 阅读」。退出时，到顶部「设置」点「退出应用」。若上次异常结束，可从书库打开「开源阅读恢复」，或在 KUAL 点「Kindle-Legado 恢复原厂界面」。
 
@@ -16,7 +16,7 @@ Kindle XMigu（KFBJWI）已移出适配范围。Touch 2011 的 5.3.7.3，以及 
 
 带开屏封面的版本将图片一并放在 `kindle-legado/assets/`。如果设备已安装 Mesquito 和 Scriptlets，可把随附的 `apps/tech.isword.legado/` 复制到 Kindle USB 根目录的 `apps/`。重新打开商店启动器后，可点「开源阅读」卡片。
 
-Kindle USB 根目录的 `fonts/`（设备路径 `/mnt/us/fonts/`）是共享字体目录。默认正文读取 `fonts/LXGWWenKai-Regular.ttf`，黑白表情读取 `fonts/noto/NotoEmoji.ttf`，这两份字体随包提供。菜单优先读取 `fonts/AlibabaPuHuiTi-3-55-Regular.ttf`。从 0.7.0 起也能识别 `阿里巴巴普惠体.ttf`、`PuHuiTi` 或 `AlibabaPuHuiTi` 开头的常用字体文件。本次安装包在根目录 `fonts/` 附带 55 Regular 原版 TTF 和 `Alibaba-PuHuiTi-LEGAL.txt`，合并字体目录后重新启动应用即可生效。未安装普惠体时，菜单使用默认正文字体。其他自装的 TTF、OTF、TTC 文件可放在 `fonts/`，在「排版 → 正文字体」选择。[阿里巴巴普惠体官方入口](https://www.alibabafonts.com/)
+Kindle USB 根目录的 `fonts/`（设备路径 `/mnt/us/fonts/`）是共享字体目录。默认正文读取 `fonts/LXGWWenKai-Regular.ttf`，黑白表情读取 `fonts/noto/NotoEmoji.ttf`，这两份字体随包提供。菜单优先读取 `fonts/AlibabaPuHuiTi-3-55-Regular.ttf`。从 0.7.0 起也能识别 `阿里巴巴普惠体.ttf`、`PuHuiTi` 或 `AlibabaPuHuiTi` 开头的常用字体文件。GitHub 公开包不附带普惠体。已安装的普惠体可继续使用，未安装时菜单使用默认正文字体。如需安装，可从下方官网取得简体中文 55 Regular 原版 TTF，放入 Kindle 根目录的 `fonts/` 后重启应用。其他自装的 TTF、OTF、TTC 文件可放在 `fonts/`，在「排版 → 正文字体」选择。[阿里巴巴普惠体官方入口](https://www.alibabafonts.com/)
 
 ### 书库图标点不开
 
@@ -24,6 +24,9 @@ Kindle USB 根目录的 `fonts/`（设备路径 `/mnt/us/fonts/`）是共享字�
 
 ## 常用设置
 
+- **快捷面板**　轻点书库顶部状态栏或从顶部下拉。点 Wi-Fi 网络名或「选择网络」可选网，右侧开关控制无线状态。支持蓝牙的机型会显示蓝牙开关。有前灯时可拖动滑杆或点加减号调节亮度。向上滑动或点面板底部箭头收起。
+- **连载和离线阅读**　在正文打开「目录 → 更新目录」，选「只看新章 → 下载新章」可保存未读更新。用「已缓存」筛选本机可读的章节。也可以从书架打开图书详情，按当前进度补齐正文或单独补图。
+- **跨设备续读**　书架提示「待选」时，点开书对照本机和云端的位置。选定后可在图书详情切回先前位置。
 - **本地书**。把书籍放进 `kindle-legado/inbox/books/`，安全弹出后在书架点「导入」→「USB 导入」。使用「Wi-Fi 传书」时，在同一 Wi-Fi 下用电脑或手机打开 Kindle 界面显示的地址，并输入访问码。支持的格式和大小见下表。
 - **PDF 目录**。PDF 有原书书签时，点击页面中央，再点顶部「目录」即可按层级浏览和跳页。已有 PDF 打开时会自动建立索引。
 - **固定版式 EPUB**。适用于静态 XHTML、SVG 和图片页面。可按书籍设置展开双页和从右向左翻页。点击页面中央可调适页、适宽、裁边、缩放和屏幕方向，也可打开书籍附带的目录。书籍混用流式与固定版式时，翻页和目录跳转会自动切换排版。
@@ -47,7 +50,7 @@ Kindle USB 根目录的 `fonts/`（设备路径 `/mnt/us/fonts/`）是共享字�
 
 已发布的 0.2.0 支持通过 USB 和 Wi-Fi 导入 TXT 与无 DRM 的流式 EPUB，单文件上限分别为 16 MiB 和 32 MiB。
 
-0.3.0 至 0.6.1 的 TXT 上限为 16 MiB。下表列出 0.7.1 USB 导入、Wi-Fi 传书和 WebDAV 原书传输的单文件上限。
+0.3.0 至 0.6.1 的 TXT 上限为 16 MiB。下表列出 0.7.2 USB 导入、Wi-Fi 传书和 WebDAV 原书传输的单文件上限。
 
 | 格式 | 单文件上限 |
 | --- | ---: |
@@ -72,6 +75,9 @@ Wi-Fi 上传 EPUB、PDF、CBZ 时，剩余空间须达到文件大小的 2 倍�
 
 ## 升级与回退
 
+**已安装 0.7.2 或更高版本**　连上 Wi-Fi 后，打开「设置 → 在线升级」。如果有新版本，点「下载更新」。看到「更新已就绪」后，退出应用，从原入口再次启动。安装期间保持电量充足，不要连接 USB。若新版未能正常启动，再次打开会尝试恢复旧程序。在线升级保留书架、阅读数据和个人设置，系统字体和外部启动入口需按发布说明手动更新。详见[在线升级说明](https://github.com/IswordSun/Kindle-Legado/blob/v0.7.2/release/ONLINE-UPDATE.md)。
+
+**手动安装、升级和回退**
 1. 退出应用并确认已回到原厂界面。连接 USB，把整个 `kindle-legado` 目录和已安装的入口复制到电脑备份。入口包括 `extensions/kindle-legado/`、`documents/` 里的两个开源阅读脚本，以及 `apps/tech.isword.legado/`。安装包只包含安装文件。书架、已导入书源、书签和离线缓存都在设备的 `kindle-legado/data/`。
 2. 在电脑另解压新包，把备份中的 `data/` 和 `inbox/` 复制到新版应用目录的对应位置。如有 `backups/` 和 `exports/`，也一起复制。`inbox/` 可包含自定义壁纸、待导入文件和 WebDAV 配置。把包内的 `fonts/` 合并到 Kindle USB 根目录。如果旧版的 `kindle-legado/fonts/` 里有自装字体，也复制到根目录的 `fonts/`，保留同名文件。旧设置中选过的字体移到新位置后仍可按原设置显示。用准备好的目录和新版入口替换 Kindle 上的文件，核对 `kindle-legado/VERSION` 和阅读数据，再安全弹出。确认书架和离线续读可用后再处理备份。
 3. 如果复制中断，先保持应用关闭。移出 Kindle 上未复制完整的应用目录和本次替换或新增的入口，再将电脑上的备份按原路径完整复制回来。安全弹出后，用恢复的旧版检查能否离线续读。

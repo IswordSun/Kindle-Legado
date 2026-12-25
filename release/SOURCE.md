@@ -4,13 +4,13 @@
 
 本地预览需要 Rust、Cargo、libclang、C 编译器、patch、pkg-config 和 FreeType。在仓库根目录执行 `bash scripts/build-worker.sh host` 和 `bash scripts/build-native.sh host`。
 
-构建 Kindle 测试包还需要 Python 3、CMake、Zig 和 Rust 的两个 ARM 目标。项目已用 Rust 1.94.1 和 Zig 0.16.0 验证。以下命令从当前提交导出源码，首次构建需要联网获取依赖。
+构建 Kindle 测试包还需要 Python 3、CMake、Zig 和 Rust 的两个 ARM 目标。项目已用 Rust 1.100.1 和 Zig 0.16.0 验证。以下命令从当前提交导出源码，首次构建需要联网获取依赖。
 
 ```sh
 rustup target add armv7-unknown-linux-musleabi armv7-unknown-linux-musleabihf
 build=$(bash scripts/build-test-artifacts.sh HEAD | tail -n 1)
-python3 scripts/package-test.py --build "$build" --version 0.7.1-test.1
-python3 scripts/package-test.py --verify dist/0.7.1-test.1/kindle-legado-0.7.1-test.1-install.zip
+python3 scripts/package-test.py --build "$build" --version 0.7.2-test.1
+python3 scripts/package-test.py --verify dist/0.7.2-test.1/kindle-legado-0.7.2-test.1-install.zip
 ```
 
 ## 源码包目录
